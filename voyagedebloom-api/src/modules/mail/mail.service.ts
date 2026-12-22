@@ -1,0 +1,208 @@
+import { Injectable, Logger } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
+import { Resend } from 'resend';
+
+export interface SendMailOptions {
+  to: string;
+  subject: string;
+  html: string;
+}
+
+@Injectable()
+export class MailService {
+  private readonly logger = new Logger(MailService.name);
+  private readonly resend: Resend | null;
+  private readonly mailFrom: string;
+  private readonly frontendUrl: string;
+  private readonly nodeEnv: string;
+
+  constructor(private readonly configService: ConfigService) {
+    const apiKey = this.configService.get<string>('resend.apiKey');
+    this.mailFrom =
+      this.configService.get<string>('resend.mailFrom') ??
+      'Voyage de Bloom <noreply@voyagedebloom.com>';
+    this.frontendUrl =
+      this.configService.get<string>('frontendUrl') ?? 'http://localhost:3000';
+    this.nodeEnv =
+      this.configService.get<string>('nodeEnv') ?? 'development';
+
+    this.resend = apiKey ? new Resend(apiKey) : null;
+  }
+
+  isConfigured(): boolean {
+    return this.resend !== null;
+  }
+
+  async sendEmail(options: SendMailOptions): Promise<{ sent: boolean }> {
+    if (!this.resend) {
+      const msg = `Resend is not configured (RESEND_API_KEY missing). Skipping email "${options.subject}" to ${options.to}`;
+      if (this.nodeEnv === 'production') {
+        this.logger.error(msg);
+      } else {
+        this.logger.warn(msg);
+      }
+      return { sent: false };
+    }
+
+    try {
+      const result = await this.resend.emails.send({
+        from: this.mailFrom,
+        to: options.to,
+        subject: options.subject,
+        html: options.html,
+      });
+
+      if (result.error) {
+        this.logger.error(
+          `Resend error sending "${options.subject}" to ${options.to}: ${result.error.message}`,
+        );
+        return { sent: false };
+      }
+
+      return { sent: true };
+    } catch (error) {
+      this.logger.error(
+        `Failed to send email "${options.subject}" to ${options.to}`,
+        error instanceof Error ? error.stack : String(error),
+      );
+      return { sent: false };
+    }
+  }
+
+  async sendEmailVerification(
+    to: string,
+    fullName: string,
+    token: string,
+  ): Promise<{ sent: boolean }> {
+    const verifyUrl = `${this.frontendUrl}/auth/verify-email?token=${encodeURIComponent(token)}`;
+    return this.sendEmail({
+      to,
+      subject: 'Verify your Voyage de Bloom account',
+      html: this.wrapLayout(
+        'Verify your email address',
+        `<p>Hello ${this.escapeHtml(fullName)},</p>
+         <p>Welcome to <strong>Voyage de Bloom</strong> — Every Journey, A New Bloom.</p>
+         <p>Please verify your email address by clicking the link below (valid for 24 hours):</p>
+         <p><a href="${verifyUrl}">Verify Email Address</a></p>`,
+      ),
+    });
+  }
+
+  async sendPasswordReset(
+    to: string,
+    fullName: string,
+    token: string,
+  ): Promise<{ sent: boolean }> {
+    const resetUrl = `${this.frontendUrl}/auth/reset-password?token=${encodeURIComponent(token)}`;
+    return this.sendEmail({
+      to,
+      subject: 'Reset your Voyage de Bloom password',
+      html: this.wrapLayout(
+        'Password Reset Request',
+        `<p>Hello ${this.escapeHtml(fullName)},</p>
+         <p>We received a request to reset your password. Use the link below (valid for 1 hour):</p>
+         <p><a href="${resetUrl}">Reset Password</a></p>
+         <p>If you did not request this, you can safely ignore this email.</p>`,
+      ),
+    });
+  }
+
+  async sendBookingConfirmation(
+    to: string,
+    fullName: string,
+    bookingCode: string,
+    listingTitle: string,
+    dpAmount: string,
+    remainingAmount: string,
+  ): Promise<{ sent: boolean }> {
+    return this.sendEmail({
+      to,
+      subject: `Booking Confirmed: ${bookingCode}`,
+      html: this.wrapLayout(
+        'Your Booking is Confirmed',
+        `<p>Hello ${this.escapeHtml(fullName)},</p>
+         <p>Your booking <strong>${this.escapeHtml(bookingCode)}</strong> for <strong>${this.escapeHtml(listingTitle)}</strong> is confirmed.</p>
+         <ul>
+           <li>Down Payment (DP) Paid: IDR ${this.escapeHtml(dpAmount)}</li>
+           <li>Remaining Balance (pay directly to partner): IDR ${this.escapeHtml(remainingAmount)}</li>
+         </ul>`,
+      ),
+    });
+  }
+
+  async sendPaymentConfirmation(
+    to: string,
+    fullName: string,
+    bookingCode: string,
+    amount: string,
+  ): Promise<{ sent: boolean }> {
+    return this.sendEmail({
+      to,
+      subject: `DP Payment Received: ${bookingCode}`,
+      html: this.wrapLayout(
+        'Down Payment Received',
+        `<p>Hello ${this.escapeHtml(fullName)},</p>
+         <p>We have received your Down Payment of <strong>IDR ${this.escapeHtml(amount)}</strong> for booking <strong>${this.escapeHtml(bookingCode)}</strong>.</p>`,
+      ),
+    });
+  }
+
+  async sendPartnerNewBookingNotification(
+    operationalEmail: string,
+    businessName: string,
+    bookingCode: string,
+    listingTitle: string,
+    confirmationType: string,
+  ): Promise<{ sent: boolean }> {
+    return this.sendEmail({
+      to: operationalEmail,
+      subject: `New Booking (${bookingCode}) — ${listingTitle}`,
+      html: this.wrapLayout(
+        'New Booking Received',
+        `<p>Hello ${this.escapeHtml(businessName)},</p>
+         <p>You have a new <strong>${this.escapeHtml(confirmationType)}</strong> booking <strong>${this.escapeHtml(bookingCode)}</strong> for <strong>${this.escapeHtml(listingTitle)}</strong>.</p>
+         <p>Please check your Partner Dashboard for details.</p>`,
+      ),
+    });
+  }
+
+  async sendBookingStatusNotification(
+    to: string,
+    fullName: string,
+    bookingCode: string,
+    newStatus: string,
+    reason?: string,
+  ): Promise<{ sent: boolean }> {
+    return this.sendEmail({
+      to,
+      subject: `Booking ${bookingCode} Update: ${newStatus}`,
+      html: this.wrapLayout(
+        'Booking Status Updated',
+        `<p>Hello ${this.escapeHtml(fullName)},</p>
+         <p>Your booking <strong>${this.escapeHtml(bookingCode)}</strong> status is now <strong>${this.escapeHtml(newStatus)}</strong>.</p>
+         ${reason ? `<p>Note: ${this.escapeHtml(reason)}</p>` : ''}`,
+      ),
+    });
+  }
+
+  private wrapLayout(heading: string, bodyHtml: string): string {
+    return `
+      <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; color: #1f2937;">
+        <h2 style="color: #0f766e;">Voyage de Bloom</h2>
+        <h3>${this.escapeHtml(heading)}</h3>
+        ${bodyHtml}
+        <hr style="margin-top: 24px; border: none; border-top: 1px solid #e5e7eb;" />
+        <p style="font-size: 12px; color: #6b7280;">Every Journey, A New Bloom.</p>
+      </div>
+    `;
+  }
+
+  private escapeHtml(value: string): string {
+    return value
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+}

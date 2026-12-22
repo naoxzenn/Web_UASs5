@@ -1,0 +1,24 @@
+{
+  "name": "voyagedebloom-frontend",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "build": "nuxt build",
+    "dev": "nuxt dev",
+    "generate": "nuxt generate",
+    "preview": "nuxt preview",
+    "postinstall": "nuxt prepare"
+  },
+  "dependencies": {
+    "nuxt": "^4.7.1",
+    "vue": "^3.5.46",
+    "vue-router": "^5.5.3"
+  },
+  "overrides": {
+    "tar": "^8.1.10",
+    "minimatch": "^11.0.19"
+  },
+  "allowScripts": {
+    "esbuild@0.28.2": true
+  }
+}
