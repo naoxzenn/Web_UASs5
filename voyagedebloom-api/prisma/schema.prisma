@@ -442,6 +442,8 @@ model Listing {
   @@index([partnerId, publicationStatus])
   @@index([basePrice])
   @@index([isFeatured, publicationStatus])
+  @@index([publicationStatus, averageRating])
+  @@index([publicationStatus, createdAt])
   @@map("listings")
 }
 
@@ -476,6 +478,7 @@ model HotelProperty {
   amenities HotelAmenity[]
   roomTypes RoomType[]
 
+  @@index([accommodationType])
   @@map("hotel_properties")
 }
 
@@ -558,6 +561,7 @@ model TourPackage {
   schedules  TourSchedule[]
   departures TourDeparture[]
 
+  @@index([tourType])
   @@map("tour_packages")
 }
 
