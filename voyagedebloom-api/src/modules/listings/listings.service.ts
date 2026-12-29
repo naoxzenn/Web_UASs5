@@ -8,23 +8,47 @@ import {
   DpType,
   ListingCategory,
   PartnerStatus,
+  PartnerVerificationStatus,
   Prisma,
   PublicationStatus,
 } from '@prisma/client';
-import {
-  buildPaginatedResult,
-  type PaginationQueryDto,
-} from '../../common/dto/pagination.dto.js';
+import { buildPaginatedResult } from '../../common/dto/pagination.dto.js';
 import { toSlug } from '../../common/utils/slug.util.js';
 import { PrismaService } from '../../database/prisma.service.js';
 import { AuditService } from '../audit/audit.service.js';
 import type {
   CreateListingDto,
   CreateRoomTypeDto,
+  PartnerListingsQueryDto,
   UpdateListingDto,
+  UpdateRoomTypeDto,
 } from './dto/listing.dto.js';
 
 const COMMISSION_RATE_PERCENT = 10;
+
+const LISTING_DETAIL_INCLUDE = {
+  location: true,
+  images: { orderBy: { sortOrder: 'asc' as const } },
+  cancellationPolicy: true,
+  hotelProperty: {
+    include: {
+      amenities: true,
+      roomTypes: { include: { amenities: true } },
+    },
+  },
+  tourPackage: {
+    include: {
+      items: true,
+      schedules: true,
+    },
+  },
+  vehicle: {
+    include: {
+      requirements: true,
+      features: true,
+    },
+  },
+};
 
 @Injectable()
 export class ListingsService {
@@ -61,8 +85,13 @@ export class ListingsService {
     if (!partner) {
       throw new ForbiddenException('Partner profile is required');
     }
-    if (partner.status !== PartnerStatus.ACTIVE) {
-      throw new ForbiddenException('Partner account is not active');
+    if (
+      partner.status !== PartnerStatus.ACTIVE ||
+      partner.verificationStatus === PartnerVerificationStatus.SUSPENDED
+    ) {
+      throw new ForbiddenException(
+        'Partner account is not active or is suspended',
+      );
     }
     return partner;
   }
@@ -78,11 +107,11 @@ export class ListingsService {
       const location = await tx.location.create({
         data: {
           country: dto.location.country ?? 'Indonesia',
-          province: dto.location.province,
-          city: dto.location.city,
-          district: dto.location.district ?? null,
-          address: dto.location.address,
-          postalCode: dto.location.postalCode ?? null,
+          province: dto.location.province.trim(),
+          city: dto.location.city.trim(),
+          district: dto.location.district?.trim() ?? null,
+          address: dto.location.address.trim(),
+          postalCode: dto.location.postalCode?.trim() ?? null,
           latitude:
             dto.location.latitude !== undefined
               ? new Prisma.Decimal(dto.location.latitude)
@@ -126,43 +155,70 @@ export class ListingsService {
       }
 
       if (dto.category === ListingCategory.STAY && dto.hotel) {
+        const amenities = this.uniqueTrimmed(dto.hotel.amenities).map((name) => ({
+          name,
+        }));
         await tx.hotelProperty.create({
           data: {
             listingId: listing.id,
+            accommodationType: dto.hotel.accommodationType?.trim() || 'HOTEL',
             starRating: dto.hotel.starRating ?? null,
             checkInTime: dto.hotel.checkInTime ?? '14:00',
             checkOutTime: dto.hotel.checkOutTime ?? '12:00',
-            amenities: dto.hotel.amenities ?? [],
+            ...(amenities.length > 0
+              ? { amenities: { create: amenities } }
+              : {}),
           },
         });
       } else if (dto.category === ListingCategory.EXPLORE && dto.tour) {
+        const items = [
+          ...this.uniqueTrimmed(dto.tour.inclusions).map((description) => ({
+            type: 'INCLUSION' as const,
+            description,
+          })),
+          ...this.uniqueTrimmed(dto.tour.exclusions).map((description) => ({
+            type: 'EXCLUSION' as const,
+            description,
+          })),
+        ];
         await tx.tourPackage.create({
           data: {
             listingId: listing.id,
+            tourType: dto.tour.tourType?.trim() ?? null,
             durationHours: dto.tour.durationHours ?? null,
             durationDays: dto.tour.durationDays ?? 1,
-            meetingPoint: dto.tour.meetingPoint,
+            meetingPoint: dto.tour.meetingPoint.trim(),
             itinerary: dto.tour.itinerary as Prisma.InputJsonValue,
-            inclusions: dto.tour.inclusions ?? [],
-            exclusions: dto.tour.exclusions ?? [],
             minParticipants: dto.tour.minParticipants ?? 1,
             maxParticipants: dto.tour.maxParticipants,
+            ...(items.length > 0 ? { items: { create: items } } : {}),
           },
         });
       } else if (dto.category === ListingCategory.MOVE && dto.vehicle) {
+        const requirements = this.uniqueTrimmed(dto.vehicle.requirements).map(
+          (requirement) => ({ requirement }),
+        );
+        const features = this.uniqueTrimmed(dto.vehicle.features).map((name) => ({
+          name,
+        }));
         await tx.vehicle.create({
           data: {
             listingId: listing.id,
             vehicleType: dto.vehicle.vehicleType,
-            brand: dto.vehicle.brand,
-            model: dto.vehicle.model,
+            brand: dto.vehicle.brand.trim(),
+            model: dto.vehicle.model.trim(),
             year: dto.vehicle.year ?? null,
             transmission: dto.vehicle.transmission,
             seatCapacity: dto.vehicle.seatCapacity,
             luggageCapacity: dto.vehicle.luggageCapacity ?? 2,
             withDriver: dto.vehicle.withDriver ?? false,
-            requirements: dto.vehicle.requirements ?? [],
             dailyRate: new Prisma.Decimal(dto.vehicle.dailyRate),
+            ...(requirements.length > 0
+              ? { requirements: { create: requirements } }
+              : {}),
+            ...(features.length > 0
+              ? { features: { create: features } }
+              : {}),
           },
         });
       }
@@ -181,24 +237,34 @@ export class ListingsService {
 
       return tx.listing.findUnique({
         where: { id: listing.id },
-        include: {
-          location: true,
-          images: true,
-          hotelProperty: { include: { roomTypes: true } },
-          tourPackage: true,
-          vehicle: true,
-        },
+        include: LISTING_DETAIL_INCLUDE,
       });
     });
   }
 
-  async listPartnerListings(userId: string, query: PaginationQueryDto) {
+  async listPartnerListings(userId: string, query: PartnerListingsQueryDto) {
     const partner = await this.getActivePartnerByUserId(userId);
     const skip = (query.page - 1) * query.limit;
 
+    const where: Prisma.ListingWhereInput = {
+      partnerId: partner.id,
+      ...(query.category ? { category: query.category } : {}),
+      ...(query.publicationStatus
+        ? { publicationStatus: query.publicationStatus }
+        : {}),
+      ...(query.q && query.q.trim().length > 0
+        ? {
+            OR: [
+              { title: { contains: query.q.trim() } },
+              { shortDescription: { contains: query.q.trim() } },
+            ],
+          }
+        : {}),
+    };
+
     const [items, total] = await Promise.all([
       this.prisma.listing.findMany({
-        where: { partnerId: partner.id },
+        where,
         include: {
           location: true,
           images: { orderBy: { sortOrder: 'asc' }, take: 1 },
@@ -207,10 +273,25 @@ export class ListingsService {
         skip,
         take: query.limit,
       }),
-      this.prisma.listing.count({ where: { partnerId: partner.id } }),
+      this.prisma.listing.count({ where }),
     ]);
 
     return buildPaginatedResult(items, total, query.page, query.limit);
+  }
+
+  async getPartnerListingDetail(userId: string, listingId: string) {
+    const partner = await this.getActivePartnerByUserId(userId);
+    const listing = await this.prisma.listing.findUnique({
+      where: { id: listingId },
+      include: LISTING_DETAIL_INCLUDE,
+    });
+    if (!listing) {
+      throw new NotFoundException('Listing not found');
+    }
+    if (listing.partnerId !== partner.id) {
+      throw new ForbiddenException('You do not own this listing');
+    }
+    return listing;
   }
 
   async updateListing(
@@ -221,6 +302,7 @@ export class ListingsService {
     const partner = await this.getActivePartnerByUserId(userId);
     const listing = await this.prisma.listing.findUnique({
       where: { id: listingId },
+      include: { hotelProperty: true, tourPackage: true, vehicle: true },
     });
 
     if (!listing) {
@@ -229,36 +311,278 @@ export class ListingsService {
     if (listing.partnerId !== partner.id) {
       throw new ForbiddenException('You do not own this listing');
     }
+    if (listing.publicationStatus === PublicationStatus.ARCHIVED) {
+      throw new BadRequestException('Archived listings cannot be edited');
+    }
 
     const nextDpType = dto.dpType ?? listing.dpType;
     const nextDpValue = dto.dpValue ?? Number(listing.dpValue);
     const nextBasePrice = dto.basePrice ?? Number(listing.basePrice);
     this.validateDpConfiguration(nextDpType, nextDpValue, nextBasePrice);
 
-    return this.prisma.listing.update({
-      where: { id: listingId },
-      data: {
-        ...(dto.title !== undefined ? { title: dto.title.trim() } : {}),
-        ...(dto.shortDescription !== undefined
-          ? { shortDescription: dto.shortDescription.trim() }
-          : {}),
-        ...(dto.description !== undefined
-          ? { description: dto.description.trim() }
-          : {}),
-        ...(dto.basePrice !== undefined
-          ? { basePrice: new Prisma.Decimal(dto.basePrice) }
-          : {}),
-        ...(dto.dpType !== undefined ? { dpType: dto.dpType } : {}),
-        ...(dto.dpValue !== undefined
-          ? { dpValue: new Prisma.Decimal(dto.dpValue) }
-          : {}),
-        ...(dto.confirmationType !== undefined
-          ? { confirmationType: dto.confirmationType }
-          : {}),
-        ...(dto.cancellationPolicyId !== undefined
-          ? { cancellationPolicyId: dto.cancellationPolicyId }
-          : {}),
-      },
+    return this.prisma.$transaction(async (tx) => {
+      if (dto.location) {
+        await tx.location.update({
+          where: { id: listing.locationId },
+          data: {
+            ...(dto.location.country !== undefined
+              ? { country: dto.location.country.trim() }
+              : {}),
+            ...(dto.location.province !== undefined
+              ? { province: dto.location.province.trim() }
+              : {}),
+            ...(dto.location.city !== undefined
+              ? { city: dto.location.city.trim() }
+              : {}),
+            ...(dto.location.district !== undefined
+              ? { district: dto.location.district.trim() }
+              : {}),
+            ...(dto.location.address !== undefined
+              ? { address: dto.location.address.trim() }
+              : {}),
+            ...(dto.location.postalCode !== undefined
+              ? { postalCode: dto.location.postalCode.trim() }
+              : {}),
+            ...(dto.location.latitude !== undefined
+              ? { latitude: new Prisma.Decimal(dto.location.latitude) }
+              : {}),
+            ...(dto.location.longitude !== undefined
+              ? { longitude: new Prisma.Decimal(dto.location.longitude) }
+              : {}),
+          },
+        });
+      }
+
+      if (dto.images) {
+        await tx.listingImage.deleteMany({ where: { listingId } });
+        if (dto.images.length > 0) {
+          await tx.listingImage.createMany({
+            data: dto.images.map((img, idx) => ({
+              listingId,
+              url: img.url,
+              publicId: img.publicId ?? null,
+              altText: img.altText ?? null,
+              sortOrder: idx,
+              isPrimary: img.isPrimary ?? idx === 0,
+            })),
+          });
+        }
+      }
+
+      if (
+        listing.category === ListingCategory.STAY &&
+        dto.hotel &&
+        listing.hotelProperty
+      ) {
+        await tx.hotelProperty.update({
+          where: { id: listing.hotelProperty.id },
+          data: {
+            ...(dto.hotel.accommodationType !== undefined
+              ? { accommodationType: dto.hotel.accommodationType.trim() }
+              : {}),
+            ...(dto.hotel.starRating !== undefined
+              ? { starRating: dto.hotel.starRating }
+              : {}),
+            ...(dto.hotel.checkInTime !== undefined
+              ? { checkInTime: dto.hotel.checkInTime }
+              : {}),
+            ...(dto.hotel.checkOutTime !== undefined
+              ? { checkOutTime: dto.hotel.checkOutTime }
+              : {}),
+          },
+        });
+        if (dto.hotel.amenities !== undefined) {
+          await tx.hotelAmenity.deleteMany({
+            where: { hotelPropertyId: listing.hotelProperty.id },
+          });
+          const amenities = this.uniqueTrimmed(dto.hotel.amenities).map(
+            (name) => ({
+              hotelPropertyId: listing.hotelProperty!.id,
+              name,
+            }),
+          );
+          if (amenities.length > 0) {
+            await tx.hotelAmenity.createMany({ data: amenities });
+          }
+        }
+      } else if (
+        listing.category === ListingCategory.EXPLORE &&
+        dto.tour &&
+        listing.tourPackage
+      ) {
+        await tx.tourPackage.update({
+          where: { id: listing.tourPackage.id },
+          data: {
+            ...(dto.tour.tourType !== undefined
+              ? { tourType: dto.tour.tourType.trim() }
+              : {}),
+            ...(dto.tour.durationHours !== undefined
+              ? { durationHours: dto.tour.durationHours }
+              : {}),
+            ...(dto.tour.durationDays !== undefined
+              ? { durationDays: dto.tour.durationDays }
+              : {}),
+            ...(dto.tour.meetingPoint !== undefined
+              ? { meetingPoint: dto.tour.meetingPoint.trim() }
+              : {}),
+            ...(dto.tour.itinerary !== undefined
+              ? { itinerary: dto.tour.itinerary as Prisma.InputJsonValue }
+              : {}),
+            ...(dto.tour.minParticipants !== undefined
+              ? { minParticipants: dto.tour.minParticipants }
+              : {}),
+            ...(dto.tour.maxParticipants !== undefined
+              ? { maxParticipants: dto.tour.maxParticipants }
+              : {}),
+          },
+        });
+        if (
+          dto.tour.inclusions !== undefined ||
+          dto.tour.exclusions !== undefined
+        ) {
+          if (dto.tour.inclusions !== undefined) {
+            await tx.tourPackageItem.deleteMany({
+              where: {
+                tourPackageId: listing.tourPackage.id,
+                type: 'INCLUSION',
+              },
+            });
+            const inc = this.uniqueTrimmed(dto.tour.inclusions).map(
+              (description) => ({
+                tourPackageId: listing.tourPackage!.id,
+                type: 'INCLUSION' as const,
+                description,
+              }),
+            );
+            if (inc.length > 0) {
+              await tx.tourPackageItem.createMany({ data: inc });
+            }
+          }
+          if (dto.tour.exclusions !== undefined) {
+            await tx.tourPackageItem.deleteMany({
+              where: {
+                tourPackageId: listing.tourPackage.id,
+                type: 'EXCLUSION',
+              },
+            });
+            const exc = this.uniqueTrimmed(dto.tour.exclusions).map(
+              (description) => ({
+                tourPackageId: listing.tourPackage!.id,
+                type: 'EXCLUSION' as const,
+                description,
+              }),
+            );
+            if (exc.length > 0) {
+              await tx.tourPackageItem.createMany({ data: exc });
+            }
+          }
+        }
+      } else if (
+        listing.category === ListingCategory.MOVE &&
+        dto.vehicle &&
+        listing.vehicle
+      ) {
+        await tx.vehicle.update({
+          where: { id: listing.vehicle.id },
+          data: {
+            ...(dto.vehicle.vehicleType !== undefined
+              ? { vehicleType: dto.vehicle.vehicleType }
+              : {}),
+            ...(dto.vehicle.brand !== undefined
+              ? { brand: dto.vehicle.brand.trim() }
+              : {}),
+            ...(dto.vehicle.model !== undefined
+              ? { model: dto.vehicle.model.trim() }
+              : {}),
+            ...(dto.vehicle.year !== undefined
+              ? { year: dto.vehicle.year }
+              : {}),
+            ...(dto.vehicle.transmission !== undefined
+              ? { transmission: dto.vehicle.transmission }
+              : {}),
+            ...(dto.vehicle.seatCapacity !== undefined
+              ? { seatCapacity: dto.vehicle.seatCapacity }
+              : {}),
+            ...(dto.vehicle.luggageCapacity !== undefined
+              ? { luggageCapacity: dto.vehicle.luggageCapacity }
+              : {}),
+            ...(dto.vehicle.withDriver !== undefined
+              ? { withDriver: dto.vehicle.withDriver }
+              : {}),
+            ...(dto.vehicle.dailyRate !== undefined
+              ? { dailyRate: new Prisma.Decimal(dto.vehicle.dailyRate) }
+              : {}),
+          },
+        });
+        if (dto.vehicle.requirements !== undefined) {
+          await tx.vehicleRequirement.deleteMany({
+            where: { vehicleId: listing.vehicle.id },
+          });
+          const reqs = this.uniqueTrimmed(dto.vehicle.requirements).map(
+            (requirement) => ({
+              vehicleId: listing.vehicle!.id,
+              requirement,
+            }),
+          );
+          if (reqs.length > 0) {
+            await tx.vehicleRequirement.createMany({ data: reqs });
+          }
+        }
+        if (dto.vehicle.features !== undefined) {
+          await tx.vehicleFeature.deleteMany({
+            where: { vehicleId: listing.vehicle.id },
+          });
+          const feats = this.uniqueTrimmed(dto.vehicle.features).map((name) => ({
+            vehicleId: listing.vehicle!.id,
+            name,
+          }));
+          if (feats.length > 0) {
+            await tx.vehicleFeature.createMany({ data: feats });
+          }
+        }
+      }
+
+      await tx.listing.update({
+        where: { id: listingId },
+        data: {
+          ...(dto.title !== undefined ? { title: dto.title.trim() } : {}),
+          ...(dto.shortDescription !== undefined
+            ? { shortDescription: dto.shortDescription.trim() }
+            : {}),
+          ...(dto.description !== undefined
+            ? { description: dto.description.trim() }
+            : {}),
+          ...(dto.basePrice !== undefined
+            ? { basePrice: new Prisma.Decimal(dto.basePrice) }
+            : {}),
+          ...(dto.dpType !== undefined ? { dpType: dto.dpType } : {}),
+          ...(dto.dpValue !== undefined
+            ? { dpValue: new Prisma.Decimal(dto.dpValue) }
+            : {}),
+          ...(dto.confirmationType !== undefined
+            ? { confirmationType: dto.confirmationType }
+            : {}),
+          ...(dto.cancellationPolicyId !== undefined
+            ? { cancellationPolicyId: dto.cancellationPolicyId }
+            : {}),
+        },
+      });
+
+      await this.auditService.log(
+        {
+          actorId: userId,
+          actorRole: 'PARTNER',
+          action: 'LISTING_UPDATED',
+          entityType: 'Listing',
+          entityId: listingId,
+        },
+        tx,
+      );
+
+      return tx.listing.findUnique({
+        where: { id: listingId },
+        include: LISTING_DETAIL_INCLUDE,
+      });
     });
   }
 
@@ -276,17 +600,81 @@ export class ListingsService {
     }
     if (
       listing.publicationStatus !== PublicationStatus.DRAFT &&
-      listing.publicationStatus !== PublicationStatus.REJECTED
+      listing.publicationStatus !== PublicationStatus.REJECTED &&
+      listing.publicationStatus !== PublicationStatus.ARCHIVED
     ) {
       throw new BadRequestException(
-        'Only DRAFT or REJECTED listings can be submitted for review',
+        'Only DRAFT, REJECTED, or ARCHIVED listings can be submitted for review',
       );
     }
 
-    return this.prisma.listing.update({
+    const updated = await this.prisma.listing.update({
       where: { id: listingId },
       data: { publicationStatus: PublicationStatus.PENDING_REVIEW },
     });
+
+    await this.auditService.log({
+      actorId: userId,
+      actorRole: 'PARTNER',
+      action: 'LISTING_SUBMITTED_FOR_REVIEW',
+      entityType: 'Listing',
+      entityId: listingId,
+      oldValues: { publicationStatus: listing.publicationStatus },
+      newValues: { publicationStatus: PublicationStatus.PENDING_REVIEW },
+    });
+
+    return updated;
+  }
+
+  async archiveOrDeleteListing(userId: string, listingId: string) {
+    const partner = await this.getActivePartnerByUserId(userId);
+    const listing = await this.prisma.listing.findUnique({
+      where: { id: listingId },
+      include: { _count: { select: { bookings: true } } },
+    });
+
+    if (!listing) {
+      throw new NotFoundException('Listing not found');
+    }
+    if (listing.partnerId !== partner.id) {
+      throw new ForbiddenException('You do not own this listing');
+    }
+
+    if (
+      listing.publicationStatus === PublicationStatus.DRAFT &&
+      listing._count.bookings === 0
+    ) {
+      await this.prisma.listing.delete({ where: { id: listingId } });
+      await this.auditService.log({
+        actorId: userId,
+        actorRole: 'PARTNER',
+        action: 'LISTING_DELETED',
+        entityType: 'Listing',
+        entityId: listingId,
+      });
+      return { deleted: true, archived: false };
+    }
+
+    if (listing.publicationStatus === PublicationStatus.ARCHIVED) {
+      return { deleted: false, archived: true, listing };
+    }
+
+    const archived = await this.prisma.listing.update({
+      where: { id: listingId },
+      data: { publicationStatus: PublicationStatus.ARCHIVED },
+    });
+
+    await this.auditService.log({
+      actorId: userId,
+      actorRole: 'PARTNER',
+      action: 'LISTING_ARCHIVED',
+      entityType: 'Listing',
+      entityId: listingId,
+      oldValues: { publicationStatus: listing.publicationStatus },
+      newValues: { publicationStatus: PublicationStatus.ARCHIVED },
+    });
+
+    return { deleted: false, archived: true, listing: archived };
   }
 
   async addRoomType(
@@ -313,6 +701,10 @@ export class ListingsService {
       throw new BadRequestException('Room types are only valid for STAY listings');
     }
 
+    const amenities = this.uniqueTrimmed(dto.amenities).map((name) => ({
+      name,
+    }));
+
     return this.prisma.roomType.create({
       data: {
         hotelPropertyId: listing.hotelProperty.id,
@@ -322,8 +714,60 @@ export class ListingsService {
         bedType: dto.bedType ?? null,
         sizeSqm: dto.sizeSqm ?? null,
         basePrice: new Prisma.Decimal(dto.basePrice),
-        amenities: dto.amenities ?? [],
+        ...(amenities.length > 0 ? { amenities: { create: amenities } } : {}),
       },
+      include: { amenities: true },
+    });
+  }
+
+  async updateRoomType(
+    userId: string,
+    listingId: string,
+    roomTypeId: string,
+    dto: UpdateRoomTypeDto,
+  ) {
+    const partner = await this.getActivePartnerByUserId(userId);
+    const roomType = await this.prisma.roomType.findUnique({
+      where: { id: roomTypeId },
+      include: { hotelProperty: { include: { listing: true } } },
+    });
+
+    if (!roomType || roomType.hotelProperty.listingId !== listingId) {
+      throw new NotFoundException('Room type not found for this listing');
+    }
+    if (roomType.hotelProperty.listing.partnerId !== partner.id) {
+      throw new ForbiddenException('You do not own this listing');
+    }
+
+    return this.prisma.$transaction(async (tx) => {
+      if (dto.amenities !== undefined) {
+        await tx.roomAmenity.deleteMany({ where: { roomTypeId } });
+        const amenities = this.uniqueTrimmed(dto.amenities).map((name) => ({
+          roomTypeId,
+          name,
+        }));
+        if (amenities.length > 0) {
+          await tx.roomAmenity.createMany({ data: amenities });
+        }
+      }
+
+      return tx.roomType.update({
+        where: { id: roomTypeId },
+        data: {
+          ...(dto.name !== undefined ? { name: dto.name.trim() } : {}),
+          ...(dto.description !== undefined
+            ? { description: dto.description.trim() }
+            : {}),
+          ...(dto.maxGuests !== undefined ? { maxGuests: dto.maxGuests } : {}),
+          ...(dto.bedType !== undefined ? { bedType: dto.bedType } : {}),
+          ...(dto.sizeSqm !== undefined ? { sizeSqm: dto.sizeSqm } : {}),
+          ...(dto.basePrice !== undefined
+            ? { basePrice: new Prisma.Decimal(dto.basePrice) }
+            : {}),
+          ...(dto.isActive !== undefined ? { isActive: dto.isActive } : {}),
+        },
+        include: { amenities: true },
+      });
     });
   }
 
@@ -337,5 +781,12 @@ export class ListingsService {
     if (dto.category === ListingCategory.MOVE && !dto.vehicle) {
       throw new BadRequestException('vehicle details are required for MOVE listing');
     }
+  }
+
+  private uniqueTrimmed(values?: string[]): string[] {
+    if (!values || values.length === 0) {
+      return [];
+    }
+    return [...new Set(values.map((v) => v.trim()).filter((v) => v.length > 0))];
   }
 }

@@ -1,12 +1,19 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
-import { PublicationStatus, UserRole, UserStatus } from '@prisma/client';
+import {
+  ListingCategory,
+  PublicationStatus,
+  UserRole,
+  UserStatus,
+} from '@prisma/client';
 import {
   IsBoolean,
   IsEnum,
   IsNotEmpty,
   IsOptional,
   IsString,
+  IsUUID,
 } from 'class-validator';
+import { PaginationQueryDto } from '../../../common/dto/pagination.dto.js';
 
 export class ReviewPartnerApplicationDto {
   @ApiProperty({ example: true })
@@ -17,6 +24,28 @@ export class ReviewPartnerApplicationDto {
   @IsOptional()
   @IsString()
   rejectionReason?: string;
+}
+
+export class AdminListingsQueryDto extends PaginationQueryDto {
+  @ApiPropertyOptional({ enum: ListingCategory })
+  @IsOptional()
+  @IsEnum(ListingCategory)
+  category?: ListingCategory;
+
+  @ApiPropertyOptional({ enum: PublicationStatus })
+  @IsOptional()
+  @IsEnum(PublicationStatus)
+  publicationStatus?: PublicationStatus;
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsUUID()
+  partnerId?: string;
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsString()
+  q?: string;
 }
 
 export class ModerateListingDto {

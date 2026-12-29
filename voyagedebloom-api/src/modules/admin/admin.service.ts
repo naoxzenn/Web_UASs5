@@ -1,5 +1,6 @@
 import {
   BadRequestException,
+  ConflictException,
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
@@ -23,6 +24,7 @@ import { AuditService } from '../audit/audit.service.js';
 import { NotificationsService } from '../notifications/notifications.service.js';
 import { PartnersService } from '../partners/partners.service.js';
 import type {
+  AdminListingsQueryDto,
   ModerateListingDto,
   ReviewPartnerApplicationDto,
   UpdateUserStatusDto,
@@ -169,6 +171,21 @@ export class AdminService {
     return buildPaginatedResult(items, total, query.page, query.limit);
   }
 
+  async getPartnerApplicationDetail(applicationId: string) {
+    const application = await this.prisma.partnerApplication.findUnique({
+      where: { id: applicationId },
+      include: {
+        user: {
+          select: { id: true, email: true, fullName: true, role: true, status: true },
+        },
+      },
+    });
+    if (!application) {
+      throw new NotFoundException('Partner application not found');
+    }
+    return application;
+  }
+
   async reviewPartnerApplication(
     adminId: string,
     applicationId: string,
@@ -181,19 +198,30 @@ export class AdminService {
       throw new NotFoundException('Partner application not found');
     }
     if (application.status !== PartnerApplicationStatus.PENDING) {
-      throw new BadRequestException('Application has already been reviewed');
+      throw new ConflictException('Application has already been reviewed');
     }
 
     if (!dto.approved) {
+      const reason = dto.rejectionReason?.trim() || 'Application rejected';
       const rejected = await this.prisma.$transaction(async (tx) => {
-        const updated = await tx.partnerApplication.update({
-          where: { id: applicationId },
+        const claimed = await tx.partnerApplication.updateMany({
+          where: {
+            id: applicationId,
+            status: PartnerApplicationStatus.PENDING,
+          },
           data: {
             status: PartnerApplicationStatus.REJECTED,
             reviewedBy: adminId,
             reviewedAt: new Date(),
-            rejectionReason: dto.rejectionReason ?? 'Application rejected',
+            rejectionReason: reason,
           },
+        });
+        if (claimed.count !== 1) {
+          throw new ConflictException('Application has already been reviewed');
+        }
+
+        const updated = await tx.partnerApplication.findUnique({
+          where: { id: applicationId },
         });
 
         await this.notificationsService.create(
@@ -201,9 +229,7 @@ export class AdminService {
             userId: application.userId,
             type: NotificationType.PARTNER_REJECTED,
             title: 'Partner Application Rejected',
-            message:
-              dto.rejectionReason ??
-              'Your partner application was not approved.',
+            message: reason,
             entityType: 'PartnerApplication',
             entityId: applicationId,
           },
@@ -217,6 +243,7 @@ export class AdminService {
             action: 'PARTNER_APPLICATION_REJECTED',
             entityType: 'PartnerApplication',
             entityId: applicationId,
+            newValues: { rejectionReason: reason },
           },
           tx,
         );
@@ -231,14 +258,20 @@ export class AdminService {
     );
 
     return this.prisma.$transaction(async (tx) => {
-      await tx.partnerApplication.update({
-        where: { id: applicationId },
+      const claimed = await tx.partnerApplication.updateMany({
+        where: {
+          id: applicationId,
+          status: PartnerApplicationStatus.PENDING,
+        },
         data: {
           status: PartnerApplicationStatus.APPROVED,
           reviewedBy: adminId,
           reviewedAt: new Date(),
         },
       });
+      if (claimed.count !== 1) {
+        throw new ConflictException('Application has already been reviewed');
+      }
 
       const partner = await tx.partner.create({
         data: {
@@ -246,10 +279,12 @@ export class AdminService {
           businessName: application.businessName,
           slug,
           businessType: application.businessType,
+          contactPerson: application.contactPerson,
           operationalEmail: application.operationalEmail,
           phone: application.phone,
           address: application.address,
           city: application.city,
+          province: application.province,
           country: application.country,
           taxId: application.taxId,
           description: application.description,
@@ -290,6 +325,74 @@ export class AdminService {
     });
   }
 
+  async listListings(query: AdminListingsQueryDto) {
+    const skip = (query.page - 1) * query.limit;
+    const where: Prisma.ListingWhereInput = {
+      ...(query.category ? { category: query.category } : {}),
+      ...(query.publicationStatus
+        ? { publicationStatus: query.publicationStatus }
+        : {}),
+      ...(query.partnerId ? { partnerId: query.partnerId } : {}),
+      ...(query.q && query.q.trim().length > 0
+        ? {
+            OR: [
+              { title: { contains: query.q.trim() } },
+              { shortDescription: { contains: query.q.trim() } },
+            ],
+          }
+        : {}),
+    };
+
+    const [items, total] = await Promise.all([
+      this.prisma.listing.findMany({
+        where,
+        include: {
+          partner: { select: { id: true, businessName: true, slug: true } },
+          location: true,
+          images: { orderBy: { sortOrder: 'asc' }, take: 1 },
+        },
+        orderBy: { createdAt: 'desc' },
+        skip,
+        take: query.limit,
+      }),
+      this.prisma.listing.count({ where }),
+    ]);
+
+    return buildPaginatedResult(items, total, query.page, query.limit);
+  }
+
+  async getListingDetail(listingId: string) {
+    const listing = await this.prisma.listing.findUnique({
+      where: { id: listingId },
+      include: {
+        partner: {
+          select: {
+            id: true,
+            businessName: true,
+            slug: true,
+            status: true,
+            verificationStatus: true,
+          },
+        },
+        location: true,
+        cancellationPolicy: true,
+        images: { orderBy: { sortOrder: 'asc' } },
+        hotelProperty: {
+          include: {
+            amenities: true,
+            roomTypes: { include: { amenities: true } },
+          },
+        },
+        tourPackage: { include: { items: true, schedules: true } },
+        vehicle: { include: { requirements: true, features: true } },
+      },
+    });
+    if (!listing) {
+      throw new NotFoundException('Listing not found');
+    }
+    return listing;
+  }
+
   async moderateListing(
     adminId: string,
     listingId: string,
@@ -301,6 +404,37 @@ export class AdminService {
     });
     if (!listing) {
       throw new NotFoundException('Listing not found');
+    }
+
+    const allowedTransitions: Record<PublicationStatus, PublicationStatus[]> = {
+      [PublicationStatus.DRAFT]: [PublicationStatus.ARCHIVED],
+      [PublicationStatus.PENDING_REVIEW]: [
+        PublicationStatus.PUBLISHED,
+        PublicationStatus.REJECTED,
+        PublicationStatus.ARCHIVED,
+      ],
+      [PublicationStatus.PUBLISHED]: [
+        PublicationStatus.ARCHIVED,
+        PublicationStatus.REJECTED,
+      ],
+      [PublicationStatus.REJECTED]: [PublicationStatus.ARCHIVED],
+      [PublicationStatus.ARCHIVED]: [PublicationStatus.PENDING_REVIEW],
+    };
+
+    const allowed = allowedTransitions[listing.publicationStatus] ?? [];
+    if (!allowed.includes(dto.status)) {
+      throw new BadRequestException(
+        `Invalid listing publication status transition from ${listing.publicationStatus} to ${dto.status}`,
+      );
+    }
+
+    if (
+      dto.status === PublicationStatus.REJECTED &&
+      (!dto.moderationNotes || dto.moderationNotes.trim().length === 0)
+    ) {
+      throw new BadRequestException(
+        'moderationNotes is required when rejecting a listing',
+      );
     }
 
     return this.prisma.$transaction(async (tx) => {

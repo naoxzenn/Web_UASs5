@@ -17,6 +17,7 @@ async function bootstrap() {
     configService.get<string>('frontendUrl') ?? 'http://localhost:3000';
   const nodeEnv = configService.get<string>('nodeEnv') ?? 'development';
 
+  app.enableShutdownHooks();
   app.use(helmet());
   app.enableCors({
     origin: [frontendUrl],
@@ -45,7 +46,7 @@ async function bootstrap() {
       .build();
 
     const document = SwaggerModule.createDocument(app, swaggerConfig);
-    SwaggerModule.setup(`${apiPrefix}/docs`, app, document);
+    SwaggerModule.setup('api/docs', app, document);
   }
 
   await app.listen(port);

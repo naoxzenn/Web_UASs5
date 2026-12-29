@@ -88,6 +88,22 @@ export class MailService {
     });
   }
 
+  async sendWelcomeEmail(
+    to: string,
+    fullName: string,
+  ): Promise<{ sent: boolean }> {
+    return this.sendEmail({
+      to,
+      subject: 'Welcome to Voyage de Bloom',
+      html: this.wrapLayout(
+        'Welcome to Voyage de Bloom',
+        `<p>Hello ${this.escapeHtml(fullName)},</p>
+         <p>Your account is now verified and ready. Explore curated stays, tours, and transportation across Indonesia.</p>
+         <p><a href="${this.frontendUrl}">Start Exploring</a></p>`,
+      ),
+    });
+  }
+
   async sendPasswordReset(
     to: string,
     fullName: string,

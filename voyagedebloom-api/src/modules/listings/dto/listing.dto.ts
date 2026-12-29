@@ -1,8 +1,9 @@
-import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
+import { ApiProperty, ApiPropertyOptional, PartialType } from '@nestjs/swagger';
 import {
   ConfirmationType,
   DpType,
   ListingCategory,
+  PublicationStatus,
   TransmissionType,
   VehicleType,
 } from '@prisma/client';
@@ -23,6 +24,7 @@ import {
   Min,
   ValidateNested,
 } from 'class-validator';
+import { PaginationQueryDto } from '../../../common/dto/pagination.dto.js';
 
 export class LocationDto {
   @ApiPropertyOptional({ default: 'Indonesia' })
@@ -57,14 +59,18 @@ export class LocationDto {
 
   @ApiPropertyOptional({ example: -8.5069 })
   @IsOptional()
+  @Type(() => Number)
   @IsNumber()
   latitude?: number;
 
   @ApiPropertyOptional({ example: 115.2625 })
   @IsOptional()
+  @Type(() => Number)
   @IsNumber()
   longitude?: number;
 }
+
+export class UpdateLocationDto extends PartialType(LocationDto) {}
 
 export class ListingImageInputDto {
   @ApiProperty()
@@ -88,8 +94,15 @@ export class ListingImageInputDto {
 }
 
 export class HotelPropertyInputDto {
+  @ApiPropertyOptional({ example: 'VILLA', default: 'HOTEL' })
+  @IsOptional()
+  @IsString()
+  @MaxLength(50)
+  accommodationType?: string;
+
   @ApiPropertyOptional({ minimum: 1, maximum: 5 })
   @IsOptional()
+  @Type(() => Number)
   @IsInt()
   @Min(1)
   @Max(5)
@@ -113,14 +126,22 @@ export class HotelPropertyInputDto {
 }
 
 export class TourPackageInputDto {
+  @ApiPropertyOptional({ example: 'DAY_TOUR' })
+  @IsOptional()
+  @IsString()
+  @MaxLength(80)
+  tourType?: string;
+
   @ApiPropertyOptional()
   @IsOptional()
+  @Type(() => Number)
   @IsInt()
   @Min(1)
   durationHours?: number;
 
   @ApiPropertyOptional({ default: 1 })
   @IsOptional()
+  @Type(() => Number)
   @IsInt()
   @Min(1)
   durationDays?: number;
@@ -148,11 +169,13 @@ export class TourPackageInputDto {
 
   @ApiPropertyOptional({ default: 1 })
   @IsOptional()
+  @Type(() => Number)
   @IsInt()
   @Min(1)
   minParticipants?: number;
 
   @ApiProperty({ default: 15 })
+  @Type(() => Number)
   @IsInt()
   @Min(1)
   maxParticipants!: number;
@@ -175,6 +198,7 @@ export class VehicleInputDto {
 
   @ApiPropertyOptional({ example: 2025 })
   @IsOptional()
+  @Type(() => Number)
   @IsInt()
   @Min(1990)
   year?: number;
@@ -185,12 +209,14 @@ export class VehicleInputDto {
   transmission?: TransmissionType;
 
   @ApiProperty({ example: 7 })
+  @Type(() => Number)
   @IsInt()
   @Min(1)
   seatCapacity!: number;
 
   @ApiPropertyOptional({ default: 2 })
   @IsOptional()
+  @Type(() => Number)
   @IsInt()
   @Min(0)
   luggageCapacity?: number;
@@ -206,7 +232,14 @@ export class VehicleInputDto {
   @IsString({ each: true })
   requirements?: string[];
 
+  @ApiPropertyOptional({ type: [String], example: ['AC', 'USB Charger', 'Bluetooth'] })
+  @IsOptional()
+  @IsArray()
+  @IsString({ each: true })
+  features?: string[];
+
   @ApiProperty({ example: 650000 })
+  @Type(() => Number)
   @IsNumber()
   @Min(0)
   dailyRate!: number;
@@ -235,6 +268,7 @@ export class CreateListingDto {
   description!: string;
 
   @ApiProperty({ example: 1000000 })
+  @Type(() => Number)
   @IsNumber()
   @Min(1000)
   basePrice!: number;
@@ -247,6 +281,7 @@ export class CreateListingDto {
     example: 30,
     description: 'Percentage (10-100) or fixed IDR amount (>= 10% of basePrice)',
   })
+  @Type(() => Number)
   @IsNumber()
   @Min(10)
   dpValue!: number;
@@ -295,6 +330,7 @@ export class UpdateListingDto {
   @ApiPropertyOptional()
   @IsOptional()
   @IsString()
+  @IsNotEmpty()
   @MaxLength(180)
   title?: string;
 
@@ -307,10 +343,12 @@ export class UpdateListingDto {
   @ApiPropertyOptional()
   @IsOptional()
   @IsString()
+  @IsNotEmpty()
   description?: string;
 
   @ApiPropertyOptional()
   @IsOptional()
+  @Type(() => Number)
   @IsNumber()
   @Min(1000)
   basePrice?: number;
@@ -322,6 +360,7 @@ export class UpdateListingDto {
 
   @ApiPropertyOptional()
   @IsOptional()
+  @Type(() => Number)
   @IsNumber()
   @Min(10)
   dpValue?: number;
@@ -335,6 +374,54 @@ export class UpdateListingDto {
   @IsOptional()
   @IsUUID()
   cancellationPolicyId?: string;
+
+  @ApiPropertyOptional({ type: UpdateLocationDto })
+  @IsOptional()
+  @ValidateNested()
+  @Type(() => UpdateLocationDto)
+  location?: UpdateLocationDto;
+
+  @ApiPropertyOptional({ type: [ListingImageInputDto] })
+  @IsOptional()
+  @IsArray()
+  @ValidateNested({ each: true })
+  @Type(() => ListingImageInputDto)
+  images?: ListingImageInputDto[];
+
+  @ApiPropertyOptional({ type: HotelPropertyInputDto })
+  @IsOptional()
+  @ValidateNested()
+  @Type(() => HotelPropertyInputDto)
+  hotel?: Partial<HotelPropertyInputDto>;
+
+  @ApiPropertyOptional({ type: TourPackageInputDto })
+  @IsOptional()
+  @ValidateNested()
+  @Type(() => TourPackageInputDto)
+  tour?: Partial<TourPackageInputDto>;
+
+  @ApiPropertyOptional({ type: VehicleInputDto })
+  @IsOptional()
+  @ValidateNested()
+  @Type(() => VehicleInputDto)
+  vehicle?: Partial<VehicleInputDto>;
+}
+
+export class PartnerListingsQueryDto extends PaginationQueryDto {
+  @ApiPropertyOptional({ enum: ListingCategory })
+  @IsOptional()
+  @IsEnum(ListingCategory)
+  category?: ListingCategory;
+
+  @ApiPropertyOptional({ enum: PublicationStatus })
+  @IsOptional()
+  @IsEnum(PublicationStatus)
+  publicationStatus?: PublicationStatus;
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsString()
+  q?: string;
 }
 
 export class CreateRoomTypeDto {
@@ -349,6 +436,7 @@ export class CreateRoomTypeDto {
   description?: string;
 
   @ApiProperty({ example: 2 })
+  @Type(() => Number)
   @IsInt()
   @Min(1)
   maxGuests!: number;
@@ -360,11 +448,13 @@ export class CreateRoomTypeDto {
 
   @ApiPropertyOptional({ example: 42 })
   @IsOptional()
+  @Type(() => Number)
   @IsInt()
   @Min(1)
   sizeSqm?: number;
 
   @ApiProperty({ example: 1200000 })
+  @Type(() => Number)
   @IsNumber()
   @Min(1000)
   basePrice!: number;
@@ -374,4 +464,11 @@ export class CreateRoomTypeDto {
   @IsArray()
   @IsString({ each: true })
   amenities?: string[];
+}
+
+export class UpdateRoomTypeDto extends PartialType(CreateRoomTypeDto) {
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsBoolean()
+  isActive?: boolean;
 }

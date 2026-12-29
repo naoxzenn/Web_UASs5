@@ -5,9 +5,8 @@ import {
   type OnModuleInit,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { PrismaPg } from '@prisma/adapter-pg';
+import { PrismaMariaDb } from '@prisma/adapter-mariadb';
 import { PrismaClient } from '@prisma/client';
-import { Pool } from 'pg';
 
 @Injectable()
 export class PrismaService
@@ -15,32 +14,20 @@ export class PrismaService
   implements OnModuleInit, OnModuleDestroy
 {
   private readonly logger = new Logger(PrismaService.name);
-  private readonly pool: Pool | null;
   private readonly hasDatabaseUrl: boolean;
   private readonly configService: ConfigService;
 
   constructor(configService: ConfigService) {
     const databaseUrl = configService.get<string>('databaseUrl');
     const hasUrl = Boolean(databaseUrl && databaseUrl.trim().length > 0);
-    const pool = hasUrl
-      ? new Pool({
-          connectionString: databaseUrl,
-        })
-      : null;
+    const connectionString = hasUrl
+      ? (databaseUrl as string)
+      : 'mysql://voyage_app@localhost:3306/voyage_de_bloom';
 
-    if (pool) {
-      const adapter = new PrismaPg(pool);
-      super({ adapter });
-    } else {
-      // Fallback dummy pool so PrismaClient can be instantiated in test/schema-only environments
-      const fallbackPool = new Pool({
-        connectionString: 'postgresql://postgres:postgres@localhost:5432/voyagedebloom',
-      });
-      super({ adapter: new PrismaPg(fallbackPool) });
-    }
+    const adapter = new PrismaMariaDb(connectionString);
+    super({ adapter });
 
     this.configService = configService;
-    this.pool = pool;
     this.hasDatabaseUrl = hasUrl;
   }
 
@@ -54,10 +41,10 @@ export class PrismaService
 
     try {
       await this.$connect();
-      this.logger.log('Connected to PostgreSQL via Prisma');
+      this.logger.log('Connected to MySQL via Prisma');
     } catch (error) {
       this.logger.error(
-        'Failed to connect to PostgreSQL on startup',
+        'Failed to connect to MySQL on startup',
         error instanceof Error ? error.stack : String(error),
       );
       if (this.configService.get<string>('nodeEnv') === 'production') {
@@ -68,9 +55,6 @@ export class PrismaService
 
   async onModuleDestroy(): Promise<void> {
     await this.$disconnect();
-    if (this.pool) {
-      await this.pool.end();
-    }
   }
 
   async isHealthy(): Promise<boolean> {

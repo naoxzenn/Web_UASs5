@@ -1,4 +1,12 @@
-import { Body, Controller, Get, Patch, Post } from '@nestjs/common';
+import {
+  Body,
+  Controller,
+  Get,
+  Param,
+  ParseUUIDPipe,
+  Patch,
+  Post,
+} from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { UserRole } from '@prisma/client';
 import {
@@ -8,6 +16,7 @@ import {
 import { Roles } from '../../common/decorators/roles.decorator.js';
 import {
   CreatePartnerApplicationDto,
+  UpdatePartnerApplicationDto,
   UpdatePartnerProfileDto,
 } from './dto/partner.dto.js';
 import { PartnersService } from './partners.service.js';
@@ -18,6 +27,7 @@ import { PartnersService } from './partners.service.js';
 export class PartnersController {
   constructor(private readonly partnersService: PartnersService) {}
 
+  @Roles(UserRole.CUSTOMER)
   @Post('apply')
   @ApiOperation({ summary: 'Submit a partner registration application' })
   apply(
@@ -27,20 +37,36 @@ export class PartnersController {
     return this.partnersService.applyAsPartner(user.id, dto);
   }
 
+  @Roles(UserRole.CUSTOMER, UserRole.PARTNER)
   @Get('applications/me')
   @ApiOperation({ summary: 'List current user partner applications' })
   getMyApplications(@CurrentUser() user: AuthenticatedUser) {
     return this.partnersService.getMyApplications(user.id);
   }
 
-  @Roles(UserRole.PARTNER, UserRole.ADMIN)
+  @Roles(UserRole.CUSTOMER)
+  @Patch('applications/:id')
+  @ApiOperation({
+    summary: 'Update and resubmit a REJECTED partner application',
+  })
+  updateRejectedApplication(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: UpdatePartnerApplicationDto,
+  ) {
+    return this.partnersService.updateRejectedApplication(user.id, id, dto);
+  }
+
+  @Roles(UserRole.PARTNER)
   @Get('me')
-  @ApiOperation({ summary: 'Get current partner business profile' })
+  @ApiOperation({
+    summary: 'Get current partner business profile and listing summary',
+  })
   getMyProfile(@CurrentUser() user: AuthenticatedUser) {
     return this.partnersService.getMyPartnerProfile(user.id);
   }
 
-  @Roles(UserRole.PARTNER, UserRole.ADMIN)
+  @Roles(UserRole.PARTNER)
   @Patch('me')
   @ApiOperation({ summary: 'Update current partner business profile' })
   updateMyProfile(

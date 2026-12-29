@@ -9,6 +9,6 @@ export default defineConfig({
   datasource: {
     url:
       process.env.DATABASE_URL ??
-      'postgresql://postgres:postgres@localhost:5432/voyagedebloom?schema=public',
+      'mysql://voyage_app@localhost:3306/voyage_de_bloom',
   },
 });

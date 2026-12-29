@@ -1,15 +1,22 @@
 import {
   BadRequestException,
   ConflictException,
+  ForbiddenException,
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
-import { PartnerApplicationStatus } from '@prisma/client';
+import {
+  PartnerApplicationStatus,
+  PartnerStatus,
+  PartnerVerificationStatus,
+  PublicationStatus,
+} from '@prisma/client';
 import { toSlug } from '../../common/utils/slug.util.js';
 import { PrismaService } from '../../database/prisma.service.js';
 import { AuditService } from '../audit/audit.service.js';
 import type {
   CreatePartnerApplicationDto,
+  UpdatePartnerApplicationDto,
   UpdatePartnerProfileDto,
 } from './dto/partner.dto.js';
 
@@ -42,10 +49,12 @@ export class PartnersService {
         userId,
         businessName: dto.businessName.trim(),
         businessType: dto.businessType,
+        contactPerson: dto.contactPerson.trim(),
         operationalEmail: dto.operationalEmail.trim().toLowerCase(),
         phone: dto.phone.trim(),
         address: dto.address.trim(),
         city: dto.city.trim(),
+        province: dto.province.trim(),
         country: dto.country?.trim() ?? 'Indonesia',
         taxId: dto.taxId?.trim() ?? null,
         legalDocUrl: dto.legalDocUrl ?? null,
@@ -55,6 +64,7 @@ export class PartnersService {
 
     await this.auditService.log({
       actorId: userId,
+      actorRole: 'CUSTOMER',
       action: 'PARTNER_APPLICATION_SUBMITTED',
       entityType: 'PartnerApplication',
       entityId: application.id,
@@ -71,30 +81,52 @@ export class PartnersService {
     });
   }
 
-  async getMyPartnerProfile(userId: string) {
-    const partner = await this.prisma.partner.findUnique({
-      where: { userId },
+  async updateRejectedApplication(
+    userId: string,
+    applicationId: string,
+    dto: UpdatePartnerApplicationDto,
+  ) {
+    const application = await this.prisma.partnerApplication.findUnique({
+      where: { id: applicationId },
     });
-    if (!partner) {
-      throw new NotFoundException('Partner profile not found');
+    if (!application) {
+      throw new NotFoundException('Partner application not found');
     }
-    return partner;
-  }
-
-  async updateMyPartnerProfile(userId: string, dto: UpdatePartnerProfileDto) {
-    const partner = await this.getMyPartnerProfile(userId);
-    if (
-      dto.businessName !== undefined &&
-      dto.businessName.trim().length === 0
-    ) {
-      throw new BadRequestException('Business name cannot be empty');
+    if (application.userId !== userId) {
+      throw new ForbiddenException(
+        'You do not have permission to update this application',
+      );
+    }
+    if (application.status !== PartnerApplicationStatus.REJECTED) {
+      throw new BadRequestException(
+        'Only REJECTED partner applications can be updated and resubmitted',
+      );
     }
 
-    return this.prisma.partner.update({
-      where: { id: partner.id },
+    const pendingApp = await this.prisma.partnerApplication.findFirst({
+      where: {
+        userId,
+        status: PartnerApplicationStatus.PENDING,
+        id: { not: applicationId },
+      },
+    });
+    if (pendingApp) {
+      throw new ConflictException(
+        'You already have another pending partner application',
+      );
+    }
+
+    const updated = await this.prisma.partnerApplication.update({
+      where: { id: applicationId },
       data: {
         ...(dto.businessName !== undefined
           ? { businessName: dto.businessName.trim() }
+          : {}),
+        ...(dto.businessType !== undefined
+          ? { businessType: dto.businessType }
+          : {}),
+        ...(dto.contactPerson !== undefined
+          ? { contactPerson: dto.contactPerson.trim() }
           : {}),
         ...(dto.operationalEmail !== undefined
           ? { operationalEmail: dto.operationalEmail.trim().toLowerCase() }
@@ -102,12 +134,128 @@ export class PartnersService {
         ...(dto.phone !== undefined ? { phone: dto.phone.trim() } : {}),
         ...(dto.address !== undefined ? { address: dto.address.trim() } : {}),
         ...(dto.city !== undefined ? { city: dto.city.trim() } : {}),
+        ...(dto.province !== undefined
+          ? { province: dto.province.trim() }
+          : {}),
+        ...(dto.country !== undefined ? { country: dto.country.trim() } : {}),
+        ...(dto.taxId !== undefined ? { taxId: dto.taxId.trim() } : {}),
+        ...(dto.legalDocUrl !== undefined
+          ? { legalDocUrl: dto.legalDocUrl }
+          : {}),
+        ...(dto.description !== undefined
+          ? { description: dto.description.trim() }
+          : {}),
+        status: PartnerApplicationStatus.PENDING,
+        reviewedBy: null,
+        reviewedAt: null,
+        rejectionReason: null,
+      },
+    });
+
+    await this.auditService.log({
+      actorId: userId,
+      actorRole: 'CUSTOMER',
+      action: 'PARTNER_APPLICATION_RESUBMITTED',
+      entityType: 'PartnerApplication',
+      entityId: applicationId,
+    });
+
+    return updated;
+  }
+
+  async getMyPartnerProfile(userId: string) {
+    const partner = await this.prisma.partner.findUnique({
+      where: { userId },
+    });
+    if (!partner) {
+      throw new NotFoundException('Partner profile not found');
+    }
+
+    const listingGroups = await this.prisma.listing.groupBy({
+      by: ['publicationStatus'],
+      where: { partnerId: partner.id },
+      _count: { _all: true },
+    });
+
+    const byStatus: Record<PublicationStatus, number> = {
+      DRAFT: 0,
+      PENDING_REVIEW: 0,
+      PUBLISHED: 0,
+      REJECTED: 0,
+      ARCHIVED: 0,
+    };
+    let total = 0;
+    for (const group of listingGroups) {
+      byStatus[group.publicationStatus] = group._count._all;
+      total += group._count._all;
+    }
+
+    return {
+      ...partner,
+      listingsSummary: {
+        total,
+        byStatus,
+      },
+    };
+  }
+
+  async updateMyPartnerProfile(userId: string, dto: UpdatePartnerProfileDto) {
+    const partner = await this.prisma.partner.findUnique({
+      where: { userId },
+    });
+    if (!partner) {
+      throw new NotFoundException('Partner profile not found');
+    }
+    if (
+      partner.status === PartnerStatus.SUSPENDED ||
+      partner.verificationStatus === PartnerVerificationStatus.SUSPENDED
+    ) {
+      throw new ForbiddenException(
+        'Suspended partner cannot manage business profile',
+      );
+    }
+
+    if (
+      dto.businessName !== undefined &&
+      dto.businessName.trim().length === 0
+    ) {
+      throw new BadRequestException('Business name cannot be empty');
+    }
+
+    const updated = await this.prisma.partner.update({
+      where: { id: partner.id },
+      data: {
+        ...(dto.businessName !== undefined
+          ? { businessName: dto.businessName.trim() }
+          : {}),
+        ...(dto.contactPerson !== undefined
+          ? { contactPerson: dto.contactPerson.trim() }
+          : {}),
+        ...(dto.operationalEmail !== undefined
+          ? { operationalEmail: dto.operationalEmail.trim().toLowerCase() }
+          : {}),
+        ...(dto.phone !== undefined ? { phone: dto.phone.trim() } : {}),
+        ...(dto.address !== undefined ? { address: dto.address.trim() } : {}),
+        ...(dto.city !== undefined ? { city: dto.city.trim() } : {}),
+        ...(dto.province !== undefined
+          ? { province: dto.province.trim() }
+          : {}),
         ...(dto.description !== undefined
           ? { description: dto.description.trim() }
           : {}),
         ...(dto.logoUrl !== undefined ? { logoUrl: dto.logoUrl } : {}),
       },
     });
+
+    await this.auditService.log({
+      actorId: userId,
+      actorRole: 'PARTNER',
+      action: 'PARTNER_PROFILE_UPDATED',
+      entityType: 'Partner',
+      entityId: partner.id,
+    });
+
+    return updated;
   }
 
   async generateUniqueSlug(businessName: string): Promise<string> {

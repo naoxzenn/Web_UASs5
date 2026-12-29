@@ -105,9 +105,9 @@ export class PaymentsService {
     const dpAmountNumber = Number(booking.dpAmount);
     const invoiceDurationSeconds = booking.paymentDeadline
       ? Math.max(
-          300,
-          Math.floor((booking.paymentDeadline.getTime() - Date.now()) / 1000),
-        )
+        300,
+        Math.floor((booking.paymentDeadline.getTime() - Date.now()) / 1000),
+      )
       : 1800;
 
     const authHeader = `Basic ${Buffer.from(`${this.xenditSecretKey}:`).toString('base64')}`;

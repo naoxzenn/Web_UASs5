@@ -18,6 +18,7 @@ import { Roles } from '../../common/decorators/roles.decorator.js';
 import { PaginationQueryDto } from '../../common/dto/pagination.dto.js';
 import { AdminService } from './admin.service.js';
 import {
+  AdminListingsQueryDto,
   ModerateListingDto,
   ReviewPartnerApplicationDto,
   SettleCommissionDto,
@@ -59,6 +60,12 @@ export class AdminController {
     return this.adminService.listPartnerApplications(query);
   }
 
+  @Get('partner-applications/:id')
+  @ApiOperation({ summary: 'Get partner registration application detail' })
+  getPartnerApplicationDetail(@Param('id', ParseUUIDPipe) id: string) {
+    return this.adminService.getPartnerApplicationDetail(id);
+  }
+
   @Post('partner-applications/:id/review')
   @ApiOperation({ summary: 'Approve or reject a partner application' })
   reviewPartnerApplication(
@@ -67,6 +74,18 @@ export class AdminController {
     @Body() dto: ReviewPartnerApplicationDto,
   ) {
     return this.adminService.reviewPartnerApplication(admin.id, id, dto);
+  }
+
+  @Get('listings')
+  @ApiOperation({ summary: 'List all listings across partners with filters' })
+  listListings(@Query() query: AdminListingsQueryDto) {
+    return this.adminService.listListings(query);
+  }
+
+  @Get('listings/:id')
+  @ApiOperation({ summary: 'Get full listing detail for admin moderation' })
+  getListingDetail(@Param('id', ParseUUIDPipe) id: string) {
+    return this.adminService.getListingDetail(id);
   }
 
   @Patch('listings/:id/moderate')

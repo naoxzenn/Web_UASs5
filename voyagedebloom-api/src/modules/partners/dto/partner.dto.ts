@@ -1,4 +1,4 @@
-import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
+import { ApiProperty, ApiPropertyOptional, PartialType } from '@nestjs/swagger';
 import { BusinessType } from '@prisma/client';
 import {
   IsEmail,
@@ -21,6 +21,12 @@ export class CreatePartnerApplicationDto {
   @IsEnum(BusinessType)
   businessType!: BusinessType;
 
+  @ApiProperty({ example: 'Made Wijaya' })
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(120)
+  contactPerson!: string;
+
   @ApiProperty({
     example: 'ops@nusapenidaretreat.com',
     description: 'Operational email, separate from login email',
@@ -42,7 +48,14 @@ export class CreatePartnerApplicationDto {
   @ApiProperty({ example: 'Klungkung' })
   @IsString()
   @IsNotEmpty()
+  @MaxLength(100)
   city!: string;
+
+  @ApiProperty({ example: 'Bali' })
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(100)
+  province!: string;
 
   @ApiPropertyOptional({ example: 'Indonesia', default: 'Indonesia' })
   @IsOptional()
@@ -65,12 +78,24 @@ export class CreatePartnerApplicationDto {
   description?: string;
 }
 
+export class UpdatePartnerApplicationDto extends PartialType(
+  CreatePartnerApplicationDto,
+) {}
+
 export class UpdatePartnerProfileDto {
   @ApiPropertyOptional()
   @IsOptional()
   @IsString()
+  @IsNotEmpty()
   @MaxLength(150)
   businessName?: string;
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(120)
+  contactPerson?: string;
 
   @ApiPropertyOptional()
   @IsOptional()
@@ -80,18 +105,29 @@ export class UpdatePartnerProfileDto {
   @ApiPropertyOptional()
   @IsOptional()
   @IsString()
+  @IsNotEmpty()
   @MaxLength(30)
   phone?: string;
 
   @ApiPropertyOptional()
   @IsOptional()
   @IsString()
+  @IsNotEmpty()
   address?: string;
 
   @ApiPropertyOptional()
   @IsOptional()
   @IsString()
+  @IsNotEmpty()
+  @MaxLength(100)
   city?: string;
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(100)
+  province?: string;
 
   @ApiPropertyOptional()
   @IsOptional()

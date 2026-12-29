@@ -1,6 +1,7 @@
 import {
   Body,
   Controller,
+  Delete,
   Get,
   Param,
   ParseUUIDPipe,
@@ -15,17 +16,18 @@ import {
   type AuthenticatedUser,
 } from '../../common/decorators/current-user.decorator.js';
 import { Roles } from '../../common/decorators/roles.decorator.js';
-import { PaginationQueryDto } from '../../common/dto/pagination.dto.js';
 import {
   CreateListingDto,
   CreateRoomTypeDto,
+  PartnerListingsQueryDto,
   UpdateListingDto,
+  UpdateRoomTypeDto,
 } from './dto/listing.dto.js';
 import { ListingsService } from './listings.service.js';
 
 @ApiTags('Partner Listings')
 @ApiBearerAuth()
-@Roles(UserRole.PARTNER, UserRole.ADMIN)
+@Roles(UserRole.PARTNER)
 @Controller('partners/me/listings')
 export class ListingsController {
   constructor(private readonly listingsService: ListingsService) {}
@@ -40,12 +42,21 @@ export class ListingsController {
   }
 
   @Get()
-  @ApiOperation({ summary: 'List partner own listings' })
+  @ApiOperation({ summary: 'List partner own listings with filters and pagination' })
   listMine(
     @CurrentUser() user: AuthenticatedUser,
-    @Query() query: PaginationQueryDto,
+    @Query() query: PartnerListingsQueryDto,
   ) {
     return this.listingsService.listPartnerListings(user.id, query);
+  }
+
+  @Get(':id')
+  @ApiOperation({ summary: 'Get detail of a partner own listing' })
+  getDetail(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('id', ParseUUIDPipe) id: string,
+  ) {
+    return this.listingsService.getPartnerListingDetail(user.id, id);
   }
 
   @Patch(':id')
@@ -67,6 +78,26 @@ export class ListingsController {
     return this.listingsService.submitForReview(user.id, id);
   }
 
+  @Post(':id/archive')
+  @ApiOperation({ summary: 'Archive a partner listing' })
+  archive(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('id', ParseUUIDPipe) id: string,
+  ) {
+    return this.listingsService.archiveOrDeleteListing(user.id, id);
+  }
+
+  @Delete(':id')
+  @ApiOperation({
+    summary: 'Delete a DRAFT listing (without bookings) or archive otherwise',
+  })
+  remove(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('id', ParseUUIDPipe) id: string,
+  ) {
+    return this.listingsService.archiveOrDeleteListing(user.id, id);
+  }
+
   @Post(':id/room-types')
   @ApiOperation({ summary: 'Add a room type to a STAY listing' })
   addRoomType(
@@ -75,5 +106,16 @@ export class ListingsController {
     @Body() dto: CreateRoomTypeDto,
   ) {
     return this.listingsService.addRoomType(user.id, id, dto);
+  }
+
+  @Patch(':id/room-types/:roomTypeId')
+  @ApiOperation({ summary: 'Update a room type of a STAY listing' })
+  updateRoomType(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Param('roomTypeId', ParseUUIDPipe) roomTypeId: string,
+    @Body() dto: UpdateRoomTypeDto,
+  ) {
+    return this.listingsService.updateRoomType(user.id, id, roomTypeId, dto);
   }
 }

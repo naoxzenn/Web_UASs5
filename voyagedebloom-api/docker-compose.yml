@@ -6,7 +6,7 @@ services:
     environment:
       POSTGRES_USER: postgres
       POSTGRES_PASSWORD: postgres
-      POSTGRES_DB: voyagedebloom
+      POSTGRES_DB: voyage_de_bloom
     ports:
       - '5432:5432'
     volumes:
@@ -26,9 +26,6 @@ services:
         condition: service_healthy
     env_file:
       - .env
-    environment:
-      DATABASE_URL: postgresql://postgres:postgres@postgres:5432/voyagedebloom?schema=public
-      PORT: 8000
     ports:
       - '8000:8000'
 

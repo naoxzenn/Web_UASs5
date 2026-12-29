@@ -52,6 +52,12 @@ export interface AuthResult {
   tokens: AuthTokens;
 }
 
+export interface RegisterResult {
+  user: AuthResult['user'];
+  tokens: null;
+  requiresEmailVerification: true;
+}
+
 @Injectable()
 export class AuthService {
   private readonly googleClient: OAuth2Client | null;
@@ -73,7 +79,7 @@ export class AuthService {
   async register(
     dto: RegisterDto,
     meta?: { ipAddress?: string; userAgent?: string },
-  ): Promise<AuthResult> {
+  ): Promise<RegisterResult> {
     const email = dto.email.trim().toLowerCase();
     const existing = await this.prisma.user.findUnique({ where: { email } });
     if (existing) {
@@ -129,8 +135,19 @@ export class AuthService {
       verificationToken,
     );
 
-    const tokens = await this.issueTokenPair(user, null, meta);
-    return this.formatAuthResult(user, null, tokens);
+    return {
+      user: {
+        id: user.id,
+        email: user.email,
+        fullName: user.fullName,
+        role: user.role,
+        status: user.status,
+        emailVerifiedAt: user.emailVerifiedAt,
+        partnerId: null,
+      },
+      tokens: null,
+      requiresEmailVerification: true,
+    };
   }
 
   async login(
@@ -161,7 +178,13 @@ export class AuthService {
       throw new UnauthorizedException('Invalid email or password');
     }
 
-    if (user.status === UserStatus.SUSPENDED) {
+    if (user.status === UserStatus.PENDING_VERIFICATION) {
+      throw new ForbiddenException(
+        'Please verify your email address before logging in',
+      );
+    }
+
+    if (user.status !== UserStatus.ACTIVE) {
       throw new ForbiddenException('Your account has been suspended');
     }
 
@@ -287,7 +310,13 @@ export class AuthService {
       }
     }
 
-    if (user.status === UserStatus.SUSPENDED) {
+    if (user.status === UserStatus.PENDING_VERIFICATION) {
+      throw new ForbiddenException(
+        'Please verify your email address before logging in',
+      );
+    }
+
+    if (user.status !== UserStatus.ACTIVE) {
       throw new ForbiddenException('Your account has been suspended');
     }
 
@@ -309,6 +338,22 @@ export class AuthService {
     dto: RefreshTokenDto,
     meta?: { ipAddress?: string; userAgent?: string },
   ): Promise<AuthResult> {
+    const refreshSecret =
+      this.configService.get<string>('jwt.refreshSecret') ?? '';
+    let payload: { sub?: string; type?: string };
+    try {
+      payload = await this.jwtService.verifyAsync<{
+        sub?: string;
+        type?: string;
+      }>(dto.refreshToken, { secret: refreshSecret });
+    } catch {
+      throw new UnauthorizedException('Invalid or expired refresh token');
+    }
+
+    if (!payload.sub || payload.type !== 'refresh') {
+      throw new UnauthorizedException('Invalid refresh token payload');
+    }
+
     const tokenHash = sha256(dto.refreshToken);
     const stored = await this.prisma.refreshToken.findUnique({
       where: { tokenHash },
@@ -317,12 +362,29 @@ export class AuthService {
       },
     });
 
-    if (!stored || stored.revokedAt || stored.expiresAt < new Date()) {
+    if (!stored) {
       throw new UnauthorizedException('Invalid or expired refresh token');
     }
 
-    if (stored.user.status === UserStatus.SUSPENDED) {
-      throw new ForbiddenException('Your account has been suspended');
+    if (stored.revokedAt) {
+      // Refresh token reuse detected: revoke all active sessions for this user
+      await this.prisma.refreshToken.updateMany({
+        where: { userId: stored.userId, revokedAt: null },
+        data: { revokedAt: new Date() },
+      });
+      throw new UnauthorizedException('Refresh token has been revoked');
+    }
+
+    if (stored.expiresAt < new Date()) {
+      throw new UnauthorizedException('Invalid or expired refresh token');
+    }
+
+    if (stored.user.status !== UserStatus.ACTIVE) {
+      throw new ForbiddenException(
+        stored.user.status === UserStatus.PENDING_VERIFICATION
+          ? 'Please verify your email address before continuing'
+          : 'Your account has been suspended',
+      );
     }
 
     await this.prisma.refreshToken.update({
@@ -372,6 +434,11 @@ export class AuthService {
         },
       });
     });
+
+    await this.mailService.sendWelcomeEmail(
+      record.user.email,
+      record.user.fullName,
+    );
 
     return { verified: true };
   }
@@ -444,6 +511,10 @@ export class AuthService {
     const accessSecret = this.configService.get<string>('jwt.secret') ?? '';
     const expiresIn =
       this.configService.get<string>('jwt.expiresIn') ?? '15m';
+    const refreshSecret =
+      this.configService.get<string>('jwt.refreshSecret') ?? '';
+    const refreshExpiresIn =
+      this.configService.get<string>('jwt.refreshExpiresIn') ?? '7d';
 
     const accessToken = await this.jwtService.signAsync(
       {
@@ -458,7 +529,17 @@ export class AuthService {
       },
     );
 
-    const refreshToken = generateOpaqueToken(48);
+    const refreshToken = await this.jwtService.signAsync(
+      {
+        sub: user.id,
+        jti: generateOpaqueToken(16),
+        type: 'refresh',
+      },
+      {
+        secret: refreshSecret,
+        expiresIn: refreshExpiresIn as `${number}d`,
+      },
+    );
     const refreshExpiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
 
     await this.prisma.refreshToken.create({

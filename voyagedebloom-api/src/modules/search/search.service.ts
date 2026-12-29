@@ -24,24 +24,17 @@ export class SearchService {
     if (query.q && query.q.trim().length > 0) {
       const term = query.q.trim();
       where.OR = [
-        { title: { contains: term, mode: 'insensitive' } },
-        { shortDescription: { contains: term, mode: 'insensitive' } },
-        { description: { contains: term, mode: 'insensitive' } },
+        { title: { contains: term } },
+        { shortDescription: { contains: term } },
+        { description: { contains: term } },
       ];
     }
 
     if (query.city || query.province) {
       where.location = {
-        ...(query.city
-          ? { city: { contains: query.city.trim(), mode: 'insensitive' } }
-          : {}),
+        ...(query.city ? { city: { contains: query.city.trim() } } : {}),
         ...(query.province
-          ? {
-              province: {
-                contains: query.province.trim(),
-                mode: 'insensitive',
-              },
-            }
+          ? { province: { contains: query.province.trim() } }
           : {}),
       };
     }
