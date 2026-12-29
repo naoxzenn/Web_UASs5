@@ -1,5 +1,6 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import {
+  BookingStatus,
   ListingCategory,
   PublicationStatus,
   UserRole,
@@ -46,6 +47,23 @@ export class AdminListingsQueryDto extends PaginationQueryDto {
   @IsOptional()
   @IsString()
   q?: string;
+}
+
+export class AdminBookingsQueryDto extends PaginationQueryDto {
+  @ApiPropertyOptional({ enum: BookingStatus })
+  @IsOptional()
+  @IsEnum(BookingStatus)
+  status?: BookingStatus;
+
+  @ApiPropertyOptional({ enum: ListingCategory })
+  @IsOptional()
+  @IsEnum(ListingCategory)
+  category?: ListingCategory;
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsUUID()
+  partnerId?: string;
 }
 
 export class ModerateListingDto {

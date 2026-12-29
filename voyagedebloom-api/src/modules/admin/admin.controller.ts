@@ -16,8 +16,10 @@ import {
 } from '../../common/decorators/current-user.decorator.js';
 import { Roles } from '../../common/decorators/roles.decorator.js';
 import { PaginationQueryDto } from '../../common/dto/pagination.dto.js';
+import { BookingsService } from '../bookings/bookings.service.js';
 import { AdminService } from './admin.service.js';
 import {
+  AdminBookingsQueryDto,
   AdminListingsQueryDto,
   ModerateListingDto,
   ReviewPartnerApplicationDto,
@@ -30,7 +32,10 @@ import {
 @Roles(UserRole.ADMIN)
 @Controller('admin')
 export class AdminController {
-  constructor(private readonly adminService: AdminService) {}
+  constructor(
+    private readonly adminService: AdminService,
+    private readonly bookingsService: BookingsService,
+  ) {}
 
   @Get('dashboard')
   @ApiOperation({ summary: 'Get platform operational dashboard statistics' })
@@ -99,9 +104,21 @@ export class AdminController {
   }
 
   @Get('bookings')
-  @ApiOperation({ summary: 'Monitor all bookings' })
-  listBookings(@Query() query: PaginationQueryDto) {
+  @ApiOperation({ summary: 'Monitor all bookings with filters' })
+  listBookings(@Query() query: AdminBookingsQueryDto) {
     return this.adminService.listBookings(query);
+  }
+
+  @Get('bookings/:id')
+  @ApiOperation({ summary: 'Get booking detail for admin monitoring' })
+  getBookingDetail(@Param('id', ParseUUIDPipe) id: string) {
+    return this.adminService.getBookingDetail(id);
+  }
+
+  @Post('bookings/expire-overdue')
+  @ApiOperation({ summary: 'Manually expire overdue bookings and release inventory' })
+  expireOverdueBookings() {
+    return this.bookingsService.expireOverdueBookings();
   }
 
   @Get('payments')

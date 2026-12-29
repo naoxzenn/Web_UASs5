@@ -24,6 +24,7 @@ import { AuditService } from '../audit/audit.service.js';
 import { NotificationsService } from '../notifications/notifications.service.js';
 import { PartnersService } from '../partners/partners.service.js';
 import type {
+  AdminBookingsQueryDto,
   AdminListingsQueryDto,
   ModerateListingDto,
   ReviewPartnerApplicationDto,
@@ -483,10 +484,16 @@ export class AdminService {
     });
   }
 
-  async listBookings(query: PaginationQueryDto) {
+  async listBookings(query: AdminBookingsQueryDto) {
     const skip = (query.page - 1) * query.limit;
+    const where: Prisma.BookingWhereInput = {
+      ...(query.status ? { status: query.status } : {}),
+      ...(query.category ? { category: query.category } : {}),
+      ...(query.partnerId ? { partnerId: query.partnerId } : {}),
+    };
     const [items, total] = await Promise.all([
       this.prisma.booking.findMany({
+        where,
         include: {
           customer: { select: { id: true, fullName: true, email: true } },
           partner: { select: { id: true, businessName: true } },
@@ -496,9 +503,25 @@ export class AdminService {
         skip,
         take: query.limit,
       }),
-      this.prisma.booking.count(),
+      this.prisma.booking.count({ where }),
     ]);
     return buildPaginatedResult(items, total, query.page, query.limit);
+  }
+
+  async getBookingDetail(bookingId: string) {
+    const booking = await this.prisma.booking.findUnique({
+      where: { id: bookingId },
+      include: {
+        customer: { select: { id: true, fullName: true, email: true, phone: true } },
+        partner: { select: { id: true, businessName: true, operationalEmail: true } },
+        listing: { select: { id: true, title: true, slug: true, category: true } },
+        statusHistories: { orderBy: { createdAt: 'asc' } },
+      },
+    });
+    if (!booking) {
+      throw new NotFoundException('Booking not found');
+    }
+    return booking;
   }
 
   async listPayments(query: PaginationQueryDto) {

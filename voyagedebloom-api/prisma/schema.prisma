@@ -747,6 +747,7 @@ model Booking {
   paidAmount                 Decimal @default(0) @map("paid_amount") @db.Decimal(14, 2)
   remainingAmount            Decimal @map("remaining_amount") @db.Decimal(14, 2)
   currency                   String  @default("IDR")
+  serviceSnapshot            Json?   @map("service_snapshot")
   cancellationPolicySnapshot Json?   @map("cancellation_policy_snapshot")
 
   createdAt DateTime @default(now()) @map("created_at") @db.DateTime(3)
@@ -766,6 +767,7 @@ model Booking {
   @@index([customerId, status])
   @@index([partnerId, status])
   @@index([listingId])
+  @@index([listingId, status])
   @@index([status, paymentDeadline])
   @@index([status, partnerResponseDeadline])
   @@map("bookings")

@@ -14,9 +14,12 @@ import {
   type AuthenticatedUser,
 } from '../../common/decorators/current-user.decorator.js';
 import { Roles } from '../../common/decorators/roles.decorator.js';
-import { PaginationQueryDto } from '../../common/dto/pagination.dto.js';
 import { BookingsService } from './bookings.service.js';
-import { BookingActionReasonDto, CreateBookingDto } from './dto/booking.dto.js';
+import {
+  BookingActionReasonDto,
+  BookingListQueryDto,
+  CreateBookingDto,
+} from './dto/booking.dto.js';
 
 @ApiTags('Bookings')
 @ApiBearerAuth()
@@ -24,6 +27,7 @@ import { BookingActionReasonDto, CreateBookingDto } from './dto/booking.dto.js';
 export class BookingsController {
   constructor(private readonly bookingsService: BookingsService) {}
 
+  @Roles(UserRole.CUSTOMER)
   @Post('bookings')
   @ApiOperation({ summary: 'Create a single-listing booking (INSTANT or REQUEST)' })
   create(
@@ -33,15 +37,17 @@ export class BookingsController {
     return this.bookingsService.createBooking(user.id, dto);
   }
 
+  @Roles(UserRole.CUSTOMER)
   @Get('bookings/me')
-  @ApiOperation({ summary: 'List current customer bookings' })
+  @ApiOperation({ summary: 'List current customer bookings with filters' })
   listMine(
     @CurrentUser() user: AuthenticatedUser,
-    @Query() query: PaginationQueryDto,
+    @Query() query: BookingListQueryDto,
   ) {
     return this.bookingsService.listCustomerBookings(user.id, query);
   }
 
+  @Roles(UserRole.CUSTOMER)
   @Get('bookings/:id')
   @ApiOperation({ summary: 'Get booking detail for customer' })
   detail(
@@ -51,6 +57,7 @@ export class BookingsController {
     return this.bookingsService.getBookingDetailForCustomer(user.id, id);
   }
 
+  @Roles(UserRole.CUSTOMER)
   @Get('bookings/:id/payment-summary')
   @ApiOperation({ summary: 'Get booking financial & DP/remaining payment summary' })
   paymentSummary(
@@ -60,6 +67,7 @@ export class BookingsController {
     return this.bookingsService.getCustomerPaymentSummary(user.id, id);
   }
 
+  @Roles(UserRole.CUSTOMER)
   @Get('bookings/:id/payment-history')
   @ApiOperation({ summary: 'Get booking DP & partner payment confirmation history' })
   paymentHistory(
@@ -69,6 +77,7 @@ export class BookingsController {
     return this.bookingsService.getCustomerPaymentHistory(user.id, id);
   }
 
+  @Roles(UserRole.CUSTOMER)
   @Get('bookings/:id/remaining-balance')
   @ApiOperation({ summary: 'Get remaining balance payable directly to partner' })
   remainingBalance(
@@ -78,6 +87,7 @@ export class BookingsController {
     return this.bookingsService.getCustomerRemainingBalance(user.id, id);
   }
 
+  @Roles(UserRole.CUSTOMER)
   @Post('bookings/:id/cancel')
   @ApiOperation({ summary: 'Cancel booking as customer' })
   cancel(
@@ -93,17 +103,27 @@ export class BookingsController {
   }
 
   // Partner booking management
-  @Roles(UserRole.PARTNER, UserRole.ADMIN)
+  @Roles(UserRole.PARTNER)
   @Get('partners/me/bookings')
-  @ApiOperation({ summary: 'List bookings for current partner' })
+  @ApiOperation({ summary: 'List bookings for current partner with filters' })
   listPartnerBookings(
     @CurrentUser() user: AuthenticatedUser,
-    @Query() query: PaginationQueryDto,
+    @Query() query: BookingListQueryDto,
   ) {
     return this.bookingsService.listPartnerBookings(user.id, query);
   }
 
-  @Roles(UserRole.PARTNER, UserRole.ADMIN)
+  @Roles(UserRole.PARTNER)
+  @Get('partners/me/bookings/:id')
+  @ApiOperation({ summary: 'Get booking detail for current partner' })
+  partnerBookingDetail(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('id', ParseUUIDPipe) id: string,
+  ) {
+    return this.bookingsService.getPartnerBookingDetail(user.id, id);
+  }
+
+  @Roles(UserRole.PARTNER)
   @Get('partners/me/bookings/:id/payment-summary')
   @ApiOperation({ summary: 'Get booking payment summary for partner' })
   partnerPaymentSummary(
@@ -113,7 +133,7 @@ export class BookingsController {
     return this.bookingsService.getPartnerPaymentSummary(user.id, id);
   }
 
-  @Roles(UserRole.PARTNER, UserRole.ADMIN)
+  @Roles(UserRole.PARTNER)
   @Post('partners/me/bookings/:id/accept')
   @ApiOperation({ summary: 'Accept a REQUEST booking and lock inventory' })
   acceptBooking(
@@ -123,7 +143,7 @@ export class BookingsController {
     return this.bookingsService.acceptBookingRequest(user.id, id);
   }
 
-  @Roles(UserRole.PARTNER, UserRole.ADMIN)
+  @Roles(UserRole.PARTNER)
   @Post('partners/me/bookings/:id/reject')
   @ApiOperation({ summary: 'Reject a REQUEST booking' })
   rejectBooking(
@@ -134,7 +154,7 @@ export class BookingsController {
     return this.bookingsService.rejectBookingRequest(user.id, id, dto.reason);
   }
 
-  @Roles(UserRole.PARTNER, UserRole.ADMIN)
+  @Roles(UserRole.PARTNER)
   @Post('partners/me/bookings/:id/start')
   @ApiOperation({ summary: 'Mark confirmed booking as IN_PROGRESS' })
   startBooking(
@@ -148,7 +168,7 @@ export class BookingsController {
     );
   }
 
-  @Roles(UserRole.PARTNER, UserRole.ADMIN)
+  @Roles(UserRole.PARTNER)
   @Post('partners/me/bookings/:id/complete')
   @ApiOperation({ summary: 'Mark booking as COMPLETED' })
   completeBooking(

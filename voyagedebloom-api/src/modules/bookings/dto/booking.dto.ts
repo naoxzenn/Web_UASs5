@@ -1,7 +1,9 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
+import { BookingStatus, ListingCategory } from '@prisma/client';
 import { Type } from 'class-transformer';
 import {
   IsDateString,
+  IsEnum,
   IsInt,
   IsNotEmpty,
   IsObject,
@@ -10,6 +12,7 @@ import {
   IsUUID,
   Min,
 } from 'class-validator';
+import { PaginationQueryDto } from '../../../common/dto/pagination.dto.js';
 
 export class CreateBookingDto {
   @ApiProperty({ description: 'Single listing ID per booking' })
@@ -64,4 +67,24 @@ export class BookingActionReasonDto {
   @IsString()
   @IsNotEmpty()
   reason?: string;
+}
+
+export class BookingListQueryDto extends PaginationQueryDto {
+  @ApiPropertyOptional({ enum: BookingStatus })
+  @IsOptional()
+  @IsEnum(BookingStatus)
+  status?: BookingStatus;
+
+  @ApiPropertyOptional({ enum: ListingCategory })
+  @IsOptional()
+  @IsEnum(ListingCategory)
+  category?: ListingCategory;
+
+  @ApiPropertyOptional({
+    enum: ['newest', 'oldest', 'check_in_asc'],
+    default: 'newest',
+  })
+  @IsOptional()
+  @IsEnum(['newest', 'oldest', 'check_in_asc'])
+  sortBy?: 'newest' | 'oldest' | 'check_in_asc';
 }
