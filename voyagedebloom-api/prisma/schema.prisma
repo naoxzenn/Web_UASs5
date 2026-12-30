@@ -860,6 +860,7 @@ model Commission {
   commissionRateSnapshot Decimal          @map("commission_rate_snapshot") @db.Decimal(5, 4)
   commissionBaseAmount   Decimal          @map("commission_base_amount") @db.Decimal(14, 2)
   commissionAmount       Decimal          @map("commission_amount") @db.Decimal(14, 2)
+  currency               String           @default("IDR")
   status                 CommissionStatus @default(PENDING)
   settledAt              DateTime?        @map("settled_at") @db.DateTime(3)
   createdAt              DateTime         @default(now()) @map("created_at") @db.DateTime(3)
@@ -881,13 +882,16 @@ model PartnerLedgerEntry {
   referenceId   String          @map("reference_id")
   debitAmount   Decimal         @default(0) @map("debit_amount") @db.Decimal(14, 2)
   creditAmount  Decimal         @default(0) @map("credit_amount") @db.Decimal(14, 2)
+  currency      String          @default("IDR")
   description   String          @db.Text
   createdAt     DateTime        @default(now()) @map("created_at") @db.DateTime(3)
 
   partner Partner  @relation(fields: [partnerId], references: [id], onDelete: Restrict)
   booking Booking? @relation(fields: [bookingId], references: [id], onDelete: Restrict)
 
+  @@unique([entryType, referenceType, referenceId])
   @@index([partnerId, createdAt])
+  @@index([partnerId, entryType, createdAt])
   @@index([bookingId])
   @@map("partner_ledger_entries")
 }

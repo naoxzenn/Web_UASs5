@@ -25,6 +25,8 @@ import { NotificationsService } from '../notifications/notifications.service.js'
 import { PartnersService } from '../partners/partners.service.js';
 import type {
   AdminBookingsQueryDto,
+  AdminCommissionsQueryDto,
+  AdminLedgerQueryDto,
   AdminListingsQueryDto,
   ModerateListingDto,
   ReviewPartnerApplicationDto,
@@ -540,35 +542,63 @@ export class AdminService {
     return buildPaginatedResult(items, total, query.page, query.limit);
   }
 
-  async listCommissions(query: PaginationQueryDto) {
+  async listCommissions(query: AdminCommissionsQueryDto) {
+    const where: Prisma.CommissionWhereInput = {
+      ...(query.partnerId ? { partnerId: query.partnerId } : {}),
+      ...(query.bookingId ? { bookingId: query.bookingId } : {}),
+      ...(query.status ? { status: query.status } : {}),
+      ...(query.startDate || query.endDate
+        ? {
+            createdAt: {
+              ...(query.startDate ? { gte: new Date(query.startDate) } : {}),
+              ...(query.endDate ? { lte: new Date(query.endDate) } : {}),
+            },
+          }
+        : {}),
+    };
     const skip = (query.page - 1) * query.limit;
     const [items, total] = await Promise.all([
       this.prisma.commission.findMany({
+        where,
         include: {
           partner: { select: { id: true, businessName: true } },
           booking: { select: { bookingCode: true, status: true } },
         },
-        orderBy: { createdAt: 'desc' },
+        orderBy: { createdAt: query.sortBy === 'oldest' ? 'asc' : 'desc' },
         skip,
         take: query.limit,
       }),
-      this.prisma.commission.count(),
+      this.prisma.commission.count({ where }),
     ]);
     return buildPaginatedResult(items, total, query.page, query.limit);
   }
 
-  async listPartnerLedger(query: PaginationQueryDto) {
+  async listPartnerLedger(query: AdminLedgerQueryDto) {
+    const where: Prisma.PartnerLedgerEntryWhereInput = {
+      ...(query.partnerId ? { partnerId: query.partnerId } : {}),
+      ...(query.bookingId ? { bookingId: query.bookingId } : {}),
+      ...(query.entryType ? { entryType: query.entryType } : {}),
+      ...(query.startDate || query.endDate
+        ? {
+            createdAt: {
+              ...(query.startDate ? { gte: new Date(query.startDate) } : {}),
+              ...(query.endDate ? { lte: new Date(query.endDate) } : {}),
+            },
+          }
+        : {}),
+    };
     const skip = (query.page - 1) * query.limit;
     const [items, total] = await Promise.all([
       this.prisma.partnerLedgerEntry.findMany({
+        where,
         include: {
           partner: { select: { id: true, businessName: true } },
         },
-        orderBy: { createdAt: 'desc' },
+        orderBy: { createdAt: query.sortBy === 'oldest' ? 'asc' : 'desc' },
         skip,
         take: query.limit,
       }),
-      this.prisma.partnerLedgerEntry.count(),
+      this.prisma.partnerLedgerEntry.count({ where }),
     ]);
     return buildPaginatedResult(items, total, query.page, query.limit);
   }
@@ -637,31 +667,45 @@ export class AdminService {
       throw new NotFoundException('Commission not found');
     }
     if (commission.status !== CommissionStatus.DUE) {
-      throw new BadRequestException(
+      throw new ConflictException(
         `Commission cannot be settled from status ${commission.status}`,
       );
     }
 
     return this.prisma.$transaction(async (tx) => {
-      const updated = await tx.commission.update({
-        where: { id: commissionId },
+      const settledAt = new Date();
+      const claim = await tx.commission.updateMany({
+        where: { id: commissionId, status: CommissionStatus.DUE },
         data: {
           status: CommissionStatus.SETTLED,
-          settledAt: new Date(),
+          settledAt,
         },
       });
+      if (claim.count !== 1) {
+        throw new ConflictException(
+          'Commission has already been settled or updated concurrently',
+        );
+      }
 
-      await tx.partnerLedgerEntry.create({
-        data: {
-          partnerId: commission.partnerId,
-          bookingId: commission.bookingId,
-          entryType: LedgerEntryType.SETTLEMENT,
-          referenceType: 'Commission',
-          referenceId: commission.id,
-          debitAmount: new Prisma.Decimal(0),
-          creditAmount: commission.commissionAmount,
-          description,
-        },
+      const updated = await tx.commission.findUnique({
+        where: { id: commissionId },
+      });
+
+      await tx.partnerLedgerEntry.createMany({
+        skipDuplicates: true,
+        data: [
+          {
+            partnerId: commission.partnerId,
+            bookingId: commission.bookingId,
+            entryType: LedgerEntryType.SETTLEMENT,
+            referenceType: 'Commission',
+            referenceId: commission.id,
+            debitAmount: new Prisma.Decimal(0),
+            creditAmount: commission.commissionAmount,
+            currency: commission.currency,
+            description: description.trim(),
+          },
+        ],
       });
 
       await this.auditService.log(
@@ -671,6 +715,13 @@ export class AdminService {
           action: 'COMMISSION_SETTLED',
           entityType: 'Commission',
           entityId: commission.id,
+          oldValues: { status: CommissionStatus.DUE },
+          newValues: {
+            status: CommissionStatus.SETTLED,
+            settledAt: settledAt.toISOString(),
+            settledBy: adminId,
+            description: description.trim(),
+          },
         },
         tx,
       );

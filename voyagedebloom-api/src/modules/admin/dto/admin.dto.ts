@@ -1,6 +1,8 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import {
   BookingStatus,
+  CommissionStatus,
+  LedgerEntryType,
   ListingCategory,
   PublicationStatus,
   UserRole,
@@ -8,6 +10,7 @@ import {
 } from '@prisma/client';
 import {
   IsBoolean,
+  IsDateString,
   IsEnum,
   IsNotEmpty,
   IsOptional,
@@ -104,4 +107,68 @@ export class SettleCommissionDto {
   @IsString()
   @IsNotEmpty()
   description!: string;
+}
+
+export class AdminCommissionsQueryDto extends PaginationQueryDto {
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsUUID()
+  partnerId?: string;
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsUUID()
+  bookingId?: string;
+
+  @ApiPropertyOptional({ enum: CommissionStatus })
+  @IsOptional()
+  @IsEnum(CommissionStatus)
+  status?: CommissionStatus;
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsDateString()
+  startDate?: string;
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsDateString()
+  endDate?: string;
+
+  @ApiPropertyOptional({ enum: ['newest', 'oldest'], default: 'newest' })
+  @IsOptional()
+  @IsEnum(['newest', 'oldest'])
+  sortBy?: 'newest' | 'oldest';
+}
+
+export class AdminLedgerQueryDto extends PaginationQueryDto {
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsUUID()
+  partnerId?: string;
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsUUID()
+  bookingId?: string;
+
+  @ApiPropertyOptional({ enum: LedgerEntryType })
+  @IsOptional()
+  @IsEnum(LedgerEntryType)
+  entryType?: LedgerEntryType;
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsDateString()
+  startDate?: string;
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsDateString()
+  endDate?: string;
+
+  @ApiPropertyOptional({ enum: ['newest', 'oldest'], default: 'newest' })
+  @IsOptional()
+  @IsEnum(['newest', 'oldest'])
+  sortBy?: 'newest' | 'oldest';
 }

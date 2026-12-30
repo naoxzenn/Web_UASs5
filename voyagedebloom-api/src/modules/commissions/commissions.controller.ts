@@ -14,16 +14,17 @@ import {
   type AuthenticatedUser,
 } from '../../common/decorators/current-user.decorator.js';
 import { Roles } from '../../common/decorators/roles.decorator.js';
-import { PaginationQueryDto } from '../../common/dto/pagination.dto.js';
 import { CommissionsService } from './commissions.service.js';
 import {
+  PartnerCommissionsQueryDto,
+  PartnerLedgerQueryDto,
   ReportRemainingPaymentDto,
   VerifyRemainingPaymentDto,
 } from './dto/commission.dto.js';
 
 @ApiTags('Partner Finance & Commissions')
 @ApiBearerAuth()
-@Roles(UserRole.PARTNER, UserRole.ADMIN)
+@Roles(UserRole.PARTNER)
 @Controller('partners/me')
 export class CommissionsController {
   constructor(private readonly commissionsService: CommissionsService) {}
@@ -63,19 +64,19 @@ export class CommissionsController {
   }
 
   @Get('commissions')
-  @ApiOperation({ summary: 'List partner commission obligations' })
+  @ApiOperation({ summary: 'List partner commission obligations with filters' })
   listCommissions(
     @CurrentUser() user: AuthenticatedUser,
-    @Query() query: PaginationQueryDto,
+    @Query() query: PartnerCommissionsQueryDto,
   ) {
     return this.commissionsService.listPartnerCommissions(user.id, query);
   }
 
   @Get('ledger')
-  @ApiOperation({ summary: 'List partner double-entry ledger entries' })
+  @ApiOperation({ summary: 'List partner ledger entries with filters' })
   listLedger(
     @CurrentUser() user: AuthenticatedUser,
-    @Query() query: PaginationQueryDto,
+    @Query() query: PartnerLedgerQueryDto,
   ) {
     return this.commissionsService.listPartnerLedger(user.id, query);
   }

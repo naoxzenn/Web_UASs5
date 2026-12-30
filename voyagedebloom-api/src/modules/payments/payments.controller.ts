@@ -10,11 +10,14 @@ import {
   Post,
 } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
+import { Throttle } from '@nestjs/throttler';
+import { UserRole } from '@prisma/client';
 import {
   CurrentUser,
   type AuthenticatedUser,
 } from '../../common/decorators/current-user.decorator.js';
 import { Public } from '../../common/decorators/public.decorator.js';
+import { Roles } from '../../common/decorators/roles.decorator.js';
 import {
   CreateDpPaymentDto,
   type XenditInvoiceWebhookPayload,
@@ -27,6 +30,7 @@ export class PaymentsController {
   constructor(private readonly paymentsService: PaymentsService) {}
 
   @ApiBearerAuth()
+  @Roles(UserRole.CUSTOMER)
   @Post('dp')
   @ApiOperation({ summary: 'Create Xendit DP payment invoice for a booking' })
   createDpPayment(
@@ -34,6 +38,17 @@ export class PaymentsController {
     @Body() dto: CreateDpPaymentDto,
   ) {
     return this.paymentsService.createDpPaymentRequest(user.id, dto.bookingId);
+  }
+
+  @ApiBearerAuth()
+  @Roles(UserRole.CUSTOMER)
+  @Get('booking/:bookingId')
+  @ApiOperation({ summary: 'Get DP payment history for a customer booking' })
+  getBookingPayments(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('bookingId', ParseUUIDPipe) bookingId: string,
+  ) {
+    return this.paymentsService.getPaymentsForBooking(user.id, bookingId);
   }
 
   @ApiBearerAuth()
@@ -46,10 +61,27 @@ export class PaymentsController {
     return this.paymentsService.getPaymentStatus(user.id, id);
   }
 
+  @ApiBearerAuth()
+  @Roles(UserRole.CUSTOMER, UserRole.ADMIN)
+  @Throttle({ default: { limit: 10, ttl: 60000 } })
+  @Post(':id/sync')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({
+    summary: 'Reconcile/sync DP payment status directly from Xendit Invoice API',
+  })
+  syncStatus(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('id', ParseUUIDPipe) id: string,
+  ) {
+    return this.paymentsService.syncPaymentStatus(user.id, user.role, id);
+  }
+
   @Public()
   @Post('webhooks/xendit')
   @HttpCode(HttpStatus.OK)
-  @ApiOperation({ summary: 'Handle Xendit invoice webhook with signature verification' })
+  @ApiOperation({
+    summary: 'Handle Xendit invoice webhook with callback token verification',
+  })
   handleXenditWebhook(
     @Headers('x-callback-token') callbackToken: string | undefined,
     @Body() payload: XenditInvoiceWebhookPayload,

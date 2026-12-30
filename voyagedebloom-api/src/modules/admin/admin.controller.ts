@@ -17,9 +17,13 @@ import {
 import { Roles } from '../../common/decorators/roles.decorator.js';
 import { PaginationQueryDto } from '../../common/dto/pagination.dto.js';
 import { BookingsService } from '../bookings/bookings.service.js';
+import { RefundListQueryDto } from '../refunds/dto/refund.dto.js';
+import { RefundsService } from '../refunds/refunds.service.js';
 import { AdminService } from './admin.service.js';
 import {
   AdminBookingsQueryDto,
+  AdminCommissionsQueryDto,
+  AdminLedgerQueryDto,
   AdminListingsQueryDto,
   ModerateListingDto,
   ReviewPartnerApplicationDto,
@@ -35,6 +39,7 @@ export class AdminController {
   constructor(
     private readonly adminService: AdminService,
     private readonly bookingsService: BookingsService,
+    private readonly refundsService: RefundsService,
   ) {}
 
   @Get('dashboard')
@@ -128,8 +133,8 @@ export class AdminController {
   }
 
   @Get('commissions')
-  @ApiOperation({ summary: 'Monitor partner commissions' })
-  listCommissions(@Query() query: PaginationQueryDto) {
+  @ApiOperation({ summary: 'Monitor partner commissions with filters' })
+  listCommissions(@Query() query: AdminCommissionsQueryDto) {
     return this.adminService.listCommissions(query);
   }
 
@@ -144,8 +149,8 @@ export class AdminController {
   }
 
   @Get('partner-ledger')
-  @ApiOperation({ summary: 'Inspect partner ledger entries' })
-  listPartnerLedger(@Query() query: PaginationQueryDto) {
+  @ApiOperation({ summary: 'Inspect partner ledger entries with filters' })
+  listPartnerLedger(@Query() query: AdminLedgerQueryDto) {
     return this.adminService.listPartnerLedger(query);
   }
 
@@ -156,9 +161,9 @@ export class AdminController {
   }
 
   @Get('refunds')
-  @ApiOperation({ summary: 'Inspect refund records' })
-  listRefunds(@Query() query: PaginationQueryDto) {
-    return this.adminService.listRefunds(query);
+  @ApiOperation({ summary: 'Inspect refund records with filters' })
+  listRefunds(@Query() query: RefundListQueryDto) {
+    return this.refundsService.listAdminRefunds(query);
   }
 
   @Get('settlements')
