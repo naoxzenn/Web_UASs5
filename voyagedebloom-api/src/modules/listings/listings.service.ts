@@ -1,5 +1,6 @@
 import {
   BadRequestException,
+  ConflictException,
   ForbiddenException,
   Injectable,
   NotFoundException,
@@ -7,6 +8,7 @@ import {
 import {
   DpType,
   ListingCategory,
+  NotificationType,
   PartnerStatus,
   PartnerVerificationStatus,
   Prisma,
@@ -16,11 +18,15 @@ import { buildPaginatedResult } from '../../common/dto/pagination.dto.js';
 import { toSlug } from '../../common/utils/slug.util.js';
 import { PrismaService } from '../../database/prisma.service.js';
 import { AuditService } from '../audit/audit.service.js';
+import { MediaService } from '../media/media.service.js';
+import { NotificationsService } from '../notifications/notifications.service.js';
 import type {
+  AddListingImageDto,
   CreateListingDto,
   CreateRoomTypeDto,
   PartnerListingsQueryDto,
   UpdateListingDto,
+  UpdateListingImageDto,
   UpdateRoomTypeDto,
 } from './dto/listing.dto.js';
 
@@ -55,6 +61,8 @@ export class ListingsService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly auditService: AuditService,
+    private readonly mediaService: MediaService,
+    private readonly notificationsService: NotificationsService,
   ) {}
 
   validateDpConfiguration(
@@ -96,6 +104,24 @@ export class ListingsService {
     return partner;
   }
 
+  private async assertActiveCancellationPolicy(
+    tx: Prisma.TransactionClient,
+    cancellationPolicyId: string,
+  ): Promise<void> {
+    const policy = await tx.cancellationPolicy.findUnique({
+      where: { id: cancellationPolicyId },
+      select: { id: true, isActive: true },
+    });
+    if (!policy) {
+      throw new NotFoundException('Cancellation policy not found');
+    }
+    if (!policy.isActive) {
+      throw new BadRequestException(
+        'Selected cancellation policy is inactive and cannot be assigned to a listing',
+      );
+    }
+  }
+
   async createListing(userId: string, dto: CreateListingDto) {
     const partner = await this.getActivePartnerByUserId(userId);
     this.validateDpConfiguration(dto.dpType, dto.dpValue, dto.basePrice);
@@ -104,6 +130,9 @@ export class ListingsService {
     const slug = toSlug(dto.title, true);
 
     return this.prisma.$transaction(async (tx) => {
+      if (dto.cancellationPolicyId) {
+        await this.assertActiveCancellationPolicy(tx, dto.cancellationPolicyId);
+      }
       const location = await tx.location.create({
         data: {
           country: dto.location.country ?? 'Indonesia',
@@ -321,6 +350,14 @@ export class ListingsService {
     this.validateDpConfiguration(nextDpType, nextDpValue, nextBasePrice);
 
     return this.prisma.$transaction(async (tx) => {
+      if (
+        dto.cancellationPolicyId !== undefined &&
+        dto.cancellationPolicyId !== null &&
+        dto.cancellationPolicyId !== listing.cancellationPolicyId
+      ) {
+        await this.assertActiveCancellationPolicy(tx, dto.cancellationPolicyId);
+      }
+
       if (dto.location) {
         await tx.location.update({
           where: { id: listing.locationId },
@@ -623,6 +660,16 @@ export class ListingsService {
       newValues: { publicationStatus: PublicationStatus.PENDING_REVIEW },
     });
 
+    await this.notificationsService.notifyAdmins({
+      type: NotificationType.LISTING_SUBMITTED,
+      title: 'Listing Pending Moderation',
+      message: `Listing "${updated.title}" (${updated.category}) was submitted by ${partner.businessName} for review.`,
+      entityType: 'Listing',
+      entityId: listingId,
+      eventKey: `listing-submitted:${listingId}:${updated.updatedAt.getTime()}`,
+      data: { listingId, category: updated.category },
+    });
+
     return updated;
   }
 
@@ -769,6 +816,253 @@ export class ListingsService {
         include: { amenities: true },
       });
     });
+  }
+
+  // ==========================================
+  // LISTING IMAGE MANAGEMENT
+  // ==========================================
+
+  async listListingImages(userId: string, listingId: string) {
+    const partner = await this.getActivePartnerByUserId(userId);
+    const listing = await this.prisma.listing.findUnique({
+      where: { id: listingId },
+      select: { id: true, partnerId: true },
+    });
+    if (!listing) {
+      throw new NotFoundException('Listing not found');
+    }
+    if (listing.partnerId !== partner.id) {
+      throw new ForbiddenException('You do not own this listing');
+    }
+
+    return this.prisma.listingImage.findMany({
+      where: { listingId },
+      orderBy: [{ sortOrder: 'asc' }, { createdAt: 'asc' }],
+    });
+  }
+
+  async addListingImage(
+    userId: string,
+    listingId: string,
+    dto: AddListingImageDto,
+  ) {
+    const partner = await this.getActivePartnerByUserId(userId);
+    const listing = await this.prisma.listing.findUnique({
+      where: { id: listingId },
+      select: { id: true, partnerId: true },
+    });
+    if (!listing) {
+      throw new NotFoundException('Listing not found');
+    }
+    if (listing.partnerId !== partner.id) {
+      throw new ForbiddenException('You do not own this listing');
+    }
+
+    const asset = await this.mediaService.verifyAndFetchListingAsset(
+      partner.id,
+      listing.id,
+      dto.publicId,
+      dto.url,
+    );
+
+    try {
+      return await this.prisma.$transaction(async (tx) => {
+        const existingCount = await tx.listingImage.count({
+          where: { listingId },
+        });
+        const shouldBePrimary = dto.isPrimary === true || existingCount === 0;
+
+        if (shouldBePrimary) {
+          await tx.listingImage.updateMany({
+            where: { listingId, isPrimary: true },
+            data: { isPrimary: false },
+          });
+        }
+
+        const created = await tx.listingImage.create({
+          data: {
+            listingId,
+            url: asset.secureUrl,
+            publicId: asset.publicId,
+            format: asset.format,
+            width: asset.width ?? null,
+            height: asset.height ?? null,
+            fileSize: asset.fileSize ?? null,
+            altText: dto.altText?.trim() || null,
+            sortOrder: dto.sortOrder ?? existingCount,
+            isPrimary: shouldBePrimary,
+          },
+        });
+
+        await this.auditService.log(
+          {
+            actorId: userId,
+            actorRole: 'PARTNER',
+            action: 'LISTING_IMAGE_ADDED',
+            entityType: 'ListingImage',
+            entityId: created.id,
+            newValues: {
+              listingId,
+              publicId: created.publicId,
+              isPrimary: created.isPrimary,
+            },
+          },
+          tx,
+        );
+
+        return created;
+      });
+    } catch (error) {
+      if (
+        error instanceof Prisma.PrismaClientKnownRequestError &&
+        error.code === 'P2002'
+      ) {
+        throw new ConflictException(
+          'This image publicId is already attached to this listing',
+        );
+      }
+      throw error;
+    }
+  }
+
+  async updateListingImage(
+    userId: string,
+    listingId: string,
+    imageId: string,
+    dto: UpdateListingImageDto,
+  ) {
+    if (
+      dto.altText === undefined &&
+      dto.sortOrder === undefined &&
+      dto.isPrimary === undefined
+    ) {
+      throw new BadRequestException('At least one field must be provided');
+    }
+
+    const partner = await this.getActivePartnerByUserId(userId);
+    const image = await this.prisma.listingImage.findUnique({
+      where: { id: imageId },
+      include: { listing: { select: { id: true, partnerId: true } } },
+    });
+    if (!image || image.listingId !== listingId) {
+      throw new NotFoundException('Listing image not found');
+    }
+    if (image.listing.partnerId !== partner.id) {
+      throw new ForbiddenException('You do not own this listing');
+    }
+
+    return this.prisma.$transaction(async (tx) => {
+      if (dto.isPrimary === true) {
+        await tx.listingImage.updateMany({
+          where: { listingId, id: { not: imageId }, isPrimary: true },
+          data: { isPrimary: false },
+        });
+      }
+
+      const updated = await tx.listingImage.update({
+        where: { id: imageId },
+        data: {
+          ...(dto.altText !== undefined
+            ? { altText: dto.altText.trim() || null }
+            : {}),
+          ...(dto.sortOrder !== undefined ? { sortOrder: dto.sortOrder } : {}),
+          ...(dto.isPrimary !== undefined ? { isPrimary: dto.isPrimary } : {}),
+        },
+      });
+
+      await this.auditService.log(
+        {
+          actorId: userId,
+          actorRole: 'PARTNER',
+          action: 'LISTING_IMAGE_UPDATED',
+          entityType: 'ListingImage',
+          entityId: imageId,
+          newValues: {
+            listingId,
+            sortOrder: updated.sortOrder,
+            isPrimary: updated.isPrimary,
+          },
+        },
+        tx,
+      );
+
+      return updated;
+    });
+  }
+
+  async deleteListingImage(userId: string, listingId: string, imageId: string) {
+    const partner = await this.getActivePartnerByUserId(userId);
+    const image = await this.prisma.listingImage.findUnique({
+      where: { id: imageId },
+      include: {
+        listing: {
+          select: { id: true, partnerId: true, publicationStatus: true },
+        },
+      },
+    });
+    if (!image || image.listingId !== listingId) {
+      throw new NotFoundException('Listing image not found');
+    }
+    if (image.listing.partnerId !== partner.id) {
+      throw new ForbiddenException('You do not own this listing');
+    }
+
+    const totalImages = await this.prisma.listingImage.count({
+      where: { listingId },
+    });
+    if (
+      image.listing.publicationStatus === PublicationStatus.PUBLISHED &&
+      totalImages <= 1
+    ) {
+      throw new BadRequestException(
+        'Cannot delete the last image of a PUBLISHED listing',
+      );
+    }
+
+    await this.prisma.$transaction(async (tx) => {
+      const del = await tx.listingImage.deleteMany({
+        where: { id: imageId, listingId },
+      });
+      if (del.count !== 1) {
+        throw new NotFoundException('Listing image not found');
+      }
+
+      if (image.isPrimary) {
+        const nextPrimary = await tx.listingImage.findFirst({
+          where: { listingId },
+          orderBy: [{ sortOrder: 'asc' }, { createdAt: 'asc' }],
+        });
+        if (nextPrimary) {
+          await tx.listingImage.update({
+            where: { id: nextPrimary.id },
+            data: { isPrimary: true },
+          });
+        }
+      }
+
+      await this.auditService.log(
+        {
+          actorId: userId,
+          actorRole: 'PARTNER',
+          action: 'LISTING_IMAGE_DELETED',
+          entityType: 'ListingImage',
+          entityId: imageId,
+          oldValues: { listingId, publicId: image.publicId },
+        },
+        tx,
+      );
+    });
+
+    if (image.publicId) {
+      const remainingRefs = await this.prisma.listingImage.count({
+        where: { publicId: image.publicId },
+      });
+      if (remainingRefs === 0) {
+        await this.mediaService.safeDeleteCloudinaryImage(image.publicId);
+      }
+    }
+
+    return { deleted: true, id: imageId };
   }
 
   private validateCategoryPayload(dto: CreateListingDto): void {

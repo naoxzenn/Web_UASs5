@@ -2,6 +2,7 @@ import { Module } from '@nestjs/common';
 import { ConfigModule } from '@nestjs/config';
 import { APP_FILTER, APP_GUARD, APP_INTERCEPTOR } from '@nestjs/core';
 import { createObserveModule } from '@nestjs/observe';
+import { ScheduleModule } from '@nestjs/schedule';
 import { ThrottlerGuard, ThrottlerModule } from '@nestjs/throttler';
 import { AppController } from './app.controller.js';
 import { AppService } from './app.service.js';
@@ -28,6 +29,7 @@ import { PartnersModule } from './modules/partners/partners.module.js';
 import { PaymentsModule } from './modules/payments/payments.module.js';
 import { RefundsModule } from './modules/refunds/refunds.module.js';
 import { ReviewsModule } from './modules/reviews/reviews.module.js';
+import { SchedulerModule } from './modules/scheduler/scheduler.module.js';
 import { SearchModule } from './modules/search/search.module.js';
 import { UsersModule } from './modules/users/users.module.js';
 
@@ -40,6 +42,7 @@ export const { ObserveModule, ObserveInstrument } = createObserveModule();
       validate: validateEnv,
       load: [buildConfiguration],
     }),
+    ScheduleModule.forRoot(),
     ThrottlerModule.forRoot([
       {
         ttl: 60000,
@@ -68,6 +71,7 @@ export const { ObserveModule, ObserveInstrument } = createObserveModule();
     RefundsModule,
     MediaModule,
     ReviewsModule,
+    SchedulerModule,
     AdminModule,
   ],
   controllers: [AppController],

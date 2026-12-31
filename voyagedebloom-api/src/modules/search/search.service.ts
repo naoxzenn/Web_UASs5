@@ -608,6 +608,8 @@ export class SearchService {
             rating: true,
             title: true,
             comment: true,
+            partnerReply: true,
+            partnerRepliedAt: true,
             createdAt: true,
             customer: {
               select: { id: true, fullName: true, avatarUrl: true },

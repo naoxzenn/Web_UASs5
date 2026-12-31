@@ -13,6 +13,7 @@ import {
 import { describe, expect, it, vi } from 'vitest';
 import type { PrismaService } from '../../database/prisma.service.js';
 import type { AuditService } from '../audit/audit.service.js';
+import type { NotificationsService } from '../notifications/notifications.service.js';
 import { PartnersService } from './partners.service.js';
 
 describe('PartnersService', () => {
@@ -40,7 +41,16 @@ describe('PartnersService', () => {
       log: vi.fn().mockResolvedValue(undefined),
     } as unknown as AuditService;
 
-    const service = new PartnersService(prisma, auditService);
+    const notificationsService = {
+      create: vi.fn().mockResolvedValue(undefined),
+      notifyAdmins: vi.fn().mockResolvedValue(undefined),
+    } as unknown as NotificationsService;
+
+    const service = new PartnersService(
+      prisma,
+      auditService,
+      notificationsService,
+    );
     return {
       service,
       mocks: {
@@ -103,8 +113,10 @@ describe('PartnersService', () => {
     mocks.appFindFirst.mockResolvedValue(null);
     mocks.appUpdate.mockResolvedValue({
       id: 'app-1',
+      businessName: 'Ubud Bloom Villa Updated',
       status: PartnerApplicationStatus.PENDING,
       rejectionReason: null,
+      updatedAt: new Date(),
     });
 
     const updated = await service.updateRejectedApplication('u-1', 'app-1', {

@@ -15,6 +15,7 @@ import {
 } from '../../common/decorators/current-user.decorator.js';
 import { Public } from '../../common/decorators/public.decorator.js';
 import { AuthService } from './auth.service.js';
+import { TurnstileService } from './turnstile.service.js';
 import {
   ForgotPasswordDto,
   GoogleAuthDto,
@@ -28,13 +29,21 @@ import {
 @ApiTags('Auth')
 @Controller('auth')
 export class AuthController {
-  constructor(private readonly authService: AuthService) {}
+  constructor(
+    private readonly authService: AuthService,
+    private readonly turnstileService: TurnstileService,
+  ) {}
 
   @Public()
   @Throttle({ default: { limit: 10, ttl: 60000 } })
   @Post('register')
   @ApiOperation({ summary: 'Register a new customer account with email & password' })
-  register(@Body() dto: RegisterDto, @Req() req: Request) {
+  async register(@Body() dto: RegisterDto, @Req() req: Request) {
+    await this.turnstileService.verifyOrThrow({
+      token: dto.turnstileToken,
+      remoteIp: req.ip,
+      expectedAction: 'register',
+    });
     return this.authService.register(dto, {
       ipAddress: req.ip,
       userAgent: req.headers['user-agent'],
@@ -46,7 +55,12 @@ export class AuthController {
   @Post('login')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Login with email and password' })
-  login(@Body() dto: LoginDto, @Req() req: Request) {
+  async login(@Body() dto: LoginDto, @Req() req: Request) {
+    await this.turnstileService.verifyOrThrow({
+      token: dto.turnstileToken,
+      remoteIp: req.ip,
+      expectedAction: 'login',
+    });
     return this.authService.login(dto, {
       ipAddress: req.ip,
       userAgent: req.headers['user-agent'],
@@ -100,7 +114,12 @@ export class AuthController {
   @Post('forgot-password')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Request password reset email' })
-  forgotPassword(@Body() dto: ForgotPasswordDto) {
+  async forgotPassword(@Body() dto: ForgotPasswordDto, @Req() req: Request) {
+    await this.turnstileService.verifyOrThrow({
+      token: dto.turnstileToken,
+      remoteIp: req.ip,
+      expectedAction: 'forgot_password',
+    });
     return this.authService.forgotPassword(dto);
   }
 

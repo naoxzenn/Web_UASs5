@@ -28,6 +28,7 @@ import { PrismaService } from '../../database/prisma.service.js';
 import { AuditService } from '../audit/audit.service.js';
 import { BookingsService } from '../bookings/bookings.service.js';
 import { CommissionsService } from '../commissions/commissions.service.js';
+import { MailService } from '../mail/mail.service.js';
 import { NotificationsService } from '../notifications/notifications.service.js';
 import type {
   CreateRefundRequestDto,
@@ -42,14 +43,15 @@ interface XenditRefundResponse {
   payment_request_id?: string;
   invoice_id?: string;
   reference_id?: string;
-  amount: number;
-  currency: string;
+  amount?: number;
+  currency?: string;
   status: 'SUCCEEDED' | 'PENDING' | 'FAILED' | string;
   reason?: string;
   failure_code?: string;
 }
 
 const XENDIT_HTTP_TIMEOUT_MS = 10_000;
+const REFUND_PROCESSING_LOCK_TTL_MS = 2 * 60 * 1000;
 
 @Injectable()
 export class RefundsService {
@@ -64,6 +66,7 @@ export class RefundsService {
     private readonly commissionsService: CommissionsService,
     private readonly notificationsService: NotificationsService,
     private readonly auditService: AuditService,
+    private readonly mailService: MailService,
   ) {
     this.xenditSecretKey = this.configService.get<string>('xendit.secretKey');
     this.xenditWebhookToken = this.configService.get<string>(
@@ -214,11 +217,34 @@ export class RefundsService {
             dto.paymentSource === PaymentSource.PARTNER
               ? booking.partner.userId
               : customerId,
-          type: NotificationType.SYSTEM,
+          type: NotificationType.REFUND_REQUESTED,
           title: 'Refund Request Submitted',
           message: `Refund request of ${booking.currency} ${requestedAmount.toString()} (${dto.paymentSource}) created for booking ${booking.bookingCode}.`,
           entityType: 'Refund',
           entityId: refund.id,
+          eventKey: `refund-requested:${refund.id}`,
+          data: {
+            bookingCode: booking.bookingCode,
+            amount: requestedAmount.toString(),
+            paymentSource: dto.paymentSource,
+          },
+        },
+        tx,
+      );
+
+      await this.notificationsService.notifyAdmins(
+        {
+          type: NotificationType.REFUND_REQUESTED,
+          title: 'New Refund Request Requires Action',
+          message: `Refund request of ${booking.currency} ${requestedAmount.toString()} (${dto.paymentSource}) for booking ${booking.bookingCode} is pending review.`,
+          entityType: 'Refund',
+          entityId: refund.id,
+          eventKey: `refund-requested:${refund.id}`,
+          data: {
+            bookingId: booking.id,
+            bookingCode: booking.bookingCode,
+            paymentSource: dto.paymentSource,
+          },
         },
         tx,
       );
@@ -300,10 +326,7 @@ export class RefundsService {
   }
 
   async listPartnerRefunds(userId: string, query: RefundListQueryDto) {
-    const partner = await this.prisma.partner.findUnique({ where: { userId } });
-    if (!partner) {
-      throw new ForbiddenException('Partner profile required');
-    }
+    const partner = await this.getActivePartnerByUserId(userId);
 
     const where: Prisma.RefundWhereInput = {
       booking: { partnerId: partner.id },
@@ -452,82 +475,125 @@ export class RefundsService {
       throw new BadRequestException('Payment does not have a Xendit invoice ID');
     }
 
-    // If an externalRefundId already exists from a previous attempt, reconcile it instead of creating a second refund
-    if (refund.externalRefundId) {
-      return this.reconcileXenditRefund(adminId, refund.id, refund.externalRefundId);
-    }
-
-    const referenceId = this.getRefundReferenceId(refund.id);
-    const authHeader = `Basic ${Buffer.from(`${this.xenditSecretKey}:`).toString('base64')}`;
-
-    // Pre-check Xendit by stable reference_id before issuing a new POST /refunds
-    // Prevents duplicate external refund even after the 24h Idempotency-Key window expires
-    const existingExternal = await this.lookupXenditRefundByReference(
-      authHeader,
-      referenceId,
+    // Atomic claim before any external Xendit HTTP call (no DB transaction held during HTTP)
+    const lockTimestamp = new Date();
+    const staleBefore = new Date(
+      lockTimestamp.getTime() - REFUND_PROCESSING_LOCK_TTL_MS,
     );
-    if (existingExternal) {
-      return this.applyXenditRefundGatewayState(adminId, refund.id, existingExternal);
-    }
-
-    let xenditRes: XenditRefundResponse;
-    try {
-      const response = await fetch('https://api.xendit.co/refunds', {
-        method: 'POST',
-        headers: {
-          Authorization: authHeader,
-          'Content-Type': 'application/json',
-          'Idempotency-Key': referenceId,
-        },
-        signal: AbortSignal.timeout(XENDIT_HTTP_TIMEOUT_MS),
-        body: JSON.stringify({
-          reference_id: referenceId,
-          invoice_id: payment.xenditInvoiceId,
-          amount: Number(refund.amount),
-          currency: refund.booking.currency,
-          reason: 'REQUESTED_BY_CUSTOMER',
-        }),
-      });
-
-      if (!response.ok) {
-        const status = response.status;
-        this.logger.error(
-          `Xendit refund API failed for refund ${refund.id} with HTTP ${status}`,
-        );
-        await this.markRefundFailed(
-          adminId,
-          refund.id,
-          `Xendit refund API rejected with HTTP ${status}`,
-        );
-        throw new ServiceUnavailableException(
-          `Xendit refund API rejected request (HTTP ${status}). If channel requires manual dashboard refund, process in Xendit Dashboard and use mode=MANUAL.`,
-        );
-      }
-
-      xenditRes = (await response.json()) as XenditRefundResponse;
-    } catch (error) {
-      if (error instanceof ServiceUnavailableException) {
-        throw error;
-      }
-      // Ambiguous timeout/network error: keep PENDING and log for safe reconciliation
-      await this.auditService.log({
-        actorId: adminId,
-        actorRole: 'ADMIN',
-        action: 'REFUND_GATEWAY_TIMEOUT',
-        entityType: 'Refund',
-        entityId: refund.id,
-        newValues: {
-          referenceId,
-          message:
-            error instanceof Error ? error.message.slice(0, 300) : 'Timeout',
-        },
-      });
-      throw new ServiceUnavailableException(
-        'Xendit refund request timed out; refund remains PENDING for safe reconciliation',
+    const claim = await this.prisma.refund.updateMany({
+      where: {
+        id: refund.id,
+        status: RefundStatus.PENDING,
+        paymentSource: PaymentSource.PLATFORM,
+        OR: [
+          { processingStartedAt: null },
+          { processingStartedAt: { lt: staleBefore } },
+        ],
+      },
+      data: {
+        processingStartedAt: lockTimestamp,
+        processedBy: adminId,
+      },
+    });
+    if (claim.count !== 1) {
+      throw new ConflictException(
+        'Refund is currently being processed by another request or is no longer PENDING',
       );
     }
 
-    return this.applyXenditRefundGatewayState(adminId, refund.id, xenditRes);
+    try {
+      // If an externalRefundId already exists from a previous attempt, reconcile it instead of creating a second refund
+      if (refund.externalRefundId) {
+        return await this.reconcileXenditRefund(
+          adminId,
+          refund.id,
+          refund.externalRefundId,
+        );
+      }
+
+      const referenceId = this.getRefundReferenceId(refund.id);
+      const authHeader = `Basic ${Buffer.from(`${this.xenditSecretKey}:`).toString('base64')}`;
+
+      // Pre-check Xendit by stable reference_id before issuing a new POST /refunds
+      // Throws ServiceUnavailableException if lookup fails so we never issue a duplicate POST blindly
+      const existingExternal = await this.lookupXenditRefundByReference(
+        authHeader,
+        referenceId,
+      );
+      if (existingExternal) {
+        return await this.applyXenditRefundGatewayState(
+          adminId,
+          refund.id,
+          existingExternal,
+        );
+      }
+
+      let xenditRes: XenditRefundResponse;
+      try {
+        const response = await fetch('https://api.xendit.co/refunds', {
+          method: 'POST',
+          headers: {
+            Authorization: authHeader,
+            'Content-Type': 'application/json',
+            'Idempotency-Key': referenceId,
+          },
+          signal: AbortSignal.timeout(XENDIT_HTTP_TIMEOUT_MS),
+          body: JSON.stringify({
+            reference_id: referenceId,
+            invoice_id: payment.xenditInvoiceId,
+            amount: Number(refund.amount),
+            currency: refund.booking.currency,
+            reason: 'REQUESTED_BY_CUSTOMER',
+          }),
+        });
+
+        if (!response.ok) {
+          const status = response.status;
+          this.logger.error(
+            `Xendit refund API failed for refund ${refund.id} with HTTP ${status}`,
+          );
+          await this.markRefundFailed(
+            adminId,
+            refund.id,
+            `Xendit refund API rejected with HTTP ${status}`,
+            `HTTP_${status}`,
+          );
+          throw new ServiceUnavailableException(
+            `Xendit refund API rejected request (HTTP ${status}). If channel requires manual dashboard refund, process in Xendit Dashboard and use mode=MANUAL.`,
+          );
+        }
+
+        xenditRes = (await response.json()) as XenditRefundResponse;
+      } catch (error) {
+        if (error instanceof ServiceUnavailableException) {
+          throw error;
+        }
+        // Ambiguous timeout/network error: keep PENDING and log for safe reconciliation
+        await this.auditService.log({
+          actorId: adminId,
+          actorRole: 'ADMIN',
+          action: 'REFUND_GATEWAY_TIMEOUT',
+          entityType: 'Refund',
+          entityId: refund.id,
+          newValues: {
+            referenceId,
+            message:
+              error instanceof Error ? error.message.slice(0, 300) : 'Timeout',
+          },
+        });
+        throw new ServiceUnavailableException(
+          'Xendit refund request timed out; refund remains PENDING for safe reconciliation',
+        );
+      }
+
+      return await this.applyXenditRefundGatewayState(
+        adminId,
+        refund.id,
+        xenditRes,
+      );
+    } finally {
+      await this.releaseProcessingClaim(refund.id, lockTimestamp);
+    }
   }
 
   async reconcilePlatformRefund(adminId: string, refundId: string) {
@@ -569,6 +635,10 @@ export class RefundsService {
   }
 
   async retryFailedPlatformRefund(adminId: string, refundId: string) {
+    if (!this.xenditSecretKey) {
+      throw new ServiceUnavailableException('XENDIT_SECRET_KEY is not configured');
+    }
+
     const refund = await this.prisma.refund.findUnique({
       where: { id: refundId },
     });
@@ -584,13 +654,45 @@ export class RefundsService {
       );
     }
 
+    // Reconcile external gateway state first before transitioning FAILED -> PENDING
+    const authHeader = `Basic ${Buffer.from(`${this.xenditSecretKey}:`).toString('base64')}`;
+    const referenceId = this.getRefundReferenceId(refund.id);
+    const activeExternal = refund.externalRefundId
+      ? await this.fetchXenditRefundById(authHeader, refund.externalRefundId)
+      : await this.lookupXenditRefundByReference(authHeader, referenceId);
+
     // Atomic claim FAILED -> PENDING so two admins cannot retry simultaneously
     const claim = await this.prisma.refund.updateMany({
       where: { id: refundId, status: RefundStatus.FAILED },
-      data: { status: RefundStatus.PENDING },
+      data: {
+        status: RefundStatus.PENDING,
+        processingStartedAt: null,
+      },
     });
     if (claim.count !== 1) {
       throw new ConflictException('Refund retry was already claimed concurrently');
+    }
+
+    if (
+      activeExternal &&
+      activeExternal.status.toUpperCase() !== 'FAILED'
+    ) {
+      await this.auditService.log({
+        actorId: adminId,
+        actorRole: 'ADMIN',
+        action: 'REFUND_RETRY_RECONCILED_EXISTING',
+        entityType: 'Refund',
+        entityId: refundId,
+        newValues: {
+          externalRefundId: activeExternal.id,
+          gatewayStatus: activeExternal.status,
+        },
+      });
+      return this.applyXenditRefundGatewayState(
+        adminId,
+        refundId,
+        activeExternal,
+      );
     }
 
     await this.auditService.log({
@@ -657,6 +759,7 @@ export class RefundsService {
 
     const refund = await this.prisma.refund.findFirst({
       where: {
+        paymentSource: PaymentSource.PLATFORM,
         OR: [
           { externalRefundId: extRefundId },
           ...(parsedRefundId ? [{ id: parsedRefundId }] : []),
@@ -670,37 +773,118 @@ export class RefundsService {
         data: {
           processed: true,
           processedAt: new Date(),
-          errorMessage: 'Refund record not found',
+          errorMessage: 'Matching PLATFORM refund record not found',
         },
       });
       return { received: true };
     }
 
-    if (refund.status === RefundStatus.PENDING) {
-      await this.applyXenditRefundGatewayState(null, refund.id, {
-        id: extRefundId,
-        reference_id: refId,
-        amount: data?.amount ?? Number(refund.amount),
-        currency: data?.currency ?? 'IDR',
-        status: gwStatus,
-        failure_code: data?.failure_code,
+    try {
+      if (refund.status === RefundStatus.PENDING) {
+        await this.applyXenditRefundGatewayState(null, refund.id, {
+          id: extRefundId,
+          reference_id: refId,
+          amount: data?.amount,
+          currency: data?.currency,
+          status: gwStatus,
+          failure_code: data?.failure_code,
+        });
+      }
+
+      await this.prisma.paymentWebhookEvent.update({
+        where: { id: webhookEvent.id },
+        data: {
+          processed: true,
+          processedAt: new Date(),
+          errorMessage: null,
+        },
       });
+
+      return { received: true };
+    } catch (error) {
+      await this.prisma.paymentWebhookEvent.update({
+        where: { id: webhookEvent.id },
+        data: {
+          errorMessage:
+            error instanceof Error
+              ? error.message.slice(0, 500)
+              : 'Webhook processing failed',
+        },
+      });
+      throw error;
+    }
+  }
+
+  private async releaseProcessingClaim(
+    refundId: string,
+    lockTimestamp: Date,
+  ): Promise<void> {
+    await this.prisma.refund.updateMany({
+      where: {
+        id: refundId,
+        status: RefundStatus.PENDING,
+        processingStartedAt: lockTimestamp,
+      },
+      data: { processingStartedAt: null },
+    });
+  }
+
+  private rethrowIfExternalRefundConflict(error: unknown): never {
+    if (
+      error instanceof Prisma.PrismaClientKnownRequestError &&
+      error.code === 'P2002'
+    ) {
+      throw new ConflictException(
+        'This externalRefundId is already associated with another refund',
+      );
+    }
+    throw error;
+  }
+
+  private async fetchXenditRefundById(
+    authHeader: string,
+    externalRefundId: string,
+  ): Promise<XenditRefundResponse> {
+    let response: Response;
+    try {
+      response = await fetch(
+        `https://api.xendit.co/refunds/${encodeURIComponent(externalRefundId)}`,
+        {
+          method: 'GET',
+          headers: { Authorization: authHeader },
+          signal: AbortSignal.timeout(XENDIT_HTTP_TIMEOUT_MS),
+        },
+      );
+    } catch (error) {
+      throw new ServiceUnavailableException(
+        `Unable to reach Xendit to reconcile refund ${externalRefundId}: ${
+          error instanceof Error ? error.message : 'Network error'
+        }`,
+      );
     }
 
-    await this.prisma.paymentWebhookEvent.update({
-      where: { id: webhookEvent.id },
-      data: { processed: true, processedAt: new Date() },
-    });
+    if (!response.ok) {
+      throw new ServiceUnavailableException(
+        `Unable to reconcile Xendit refund ${externalRefundId} (HTTP ${response.status})`,
+      );
+    }
 
-    return { received: true };
+    try {
+      return (await response.json()) as XenditRefundResponse;
+    } catch {
+      throw new ServiceUnavailableException(
+        `Invalid JSON response from Xendit while reconciling refund ${externalRefundId}`,
+      );
+    }
   }
 
   private async lookupXenditRefundByReference(
     authHeader: string,
     referenceId: string,
   ): Promise<XenditRefundResponse | null> {
+    let response: Response;
     try {
-      const response = await fetch(
+      response = await fetch(
         `https://api.xendit.co/refunds?reference_id=${encodeURIComponent(referenceId)}`,
         {
           method: 'GET',
@@ -708,23 +892,42 @@ export class RefundsService {
           signal: AbortSignal.timeout(XENDIT_HTTP_TIMEOUT_MS),
         },
       );
-      if (!response.ok) {
-        return null;
-      }
-      const body = (await response.json()) as
-        | XenditRefundResponse[]
-        | { data?: XenditRefundResponse[] };
-      const list = Array.isArray(body) ? body : (body.data ?? []);
-      return (
-        list.find(
-          (item) =>
-            item.reference_id === referenceId &&
-            item.status.toUpperCase() !== 'FAILED',
-        ) ?? null
+    } catch (error) {
+      throw new ServiceUnavailableException(
+        `Xendit refund lookup failed for reference ${referenceId}: ${
+          error instanceof Error ? error.message : 'Network error'
+        }`,
       );
-    } catch {
+    }
+
+    if (response.status === 404) {
       return null;
     }
+    if (!response.ok) {
+      throw new ServiceUnavailableException(
+        `Xendit refund lookup failed for reference ${referenceId} (HTTP ${response.status})`,
+      );
+    }
+
+    let body: XenditRefundResponse[] | { data?: XenditRefundResponse[] };
+    try {
+      body = (await response.json()) as
+        | XenditRefundResponse[]
+        | { data?: XenditRefundResponse[] };
+    } catch {
+      throw new ServiceUnavailableException(
+        `Invalid JSON response from Xendit refund lookup for reference ${referenceId}`,
+      );
+    }
+
+    const list = Array.isArray(body) ? body : (body.data ?? []);
+    return (
+      list.find(
+        (item) =>
+          item.reference_id === referenceId &&
+          item.status.toUpperCase() !== 'FAILED',
+      ) ?? null
+    );
   }
 
   private async applyXenditRefundGatewayState(
@@ -732,7 +935,76 @@ export class RefundsService {
     refundId: string,
     xenditRes: XenditRefundResponse,
   ) {
+    const refund = await this.prisma.refund.findUnique({
+      where: { id: refundId },
+      include: { booking: { select: { id: true, currency: true } } },
+    });
+    if (!refund) {
+      throw new NotFoundException('Refund not found');
+    }
+    if (refund.paymentSource !== PaymentSource.PLATFORM) {
+      throw new BadRequestException(
+        'Only PLATFORM refunds can be updated from Xendit gateway state',
+      );
+    }
+
     const gwStatus = xenditRes.status.toUpperCase();
+    const hasValidAmount =
+      typeof xenditRes.amount === 'number' &&
+      Number.isFinite(xenditRes.amount) &&
+      xenditRes.amount > 0;
+    const hasValidCurrency =
+      typeof xenditRes.currency === 'string' &&
+      xenditRes.currency.trim().length > 0;
+
+    if (!hasValidAmount || !hasValidCurrency) {
+      await this.auditService.log({
+        actorId: adminId,
+        actorRole: adminId ? 'ADMIN' : 'SYSTEM',
+        action: 'REFUND_GATEWAY_VALIDATION_FAILED',
+        entityType: 'Refund',
+        entityId: refundId,
+        newValues: {
+          reason: 'Missing or invalid gateway amount/currency',
+          gatewayStatus: gwStatus,
+          externalRefundId: xenditRes.id,
+          gatewayAmount: xenditRes.amount ?? null,
+          gatewayCurrency: xenditRes.currency ?? null,
+          expectedAmount: refund.amount.toString(),
+          expectedCurrency: refund.booking.currency,
+        },
+      });
+      throw new BadRequestException(
+        'Xendit refund payload is missing valid amount or currency',
+      );
+    }
+
+    const gatewayAmount = new Prisma.Decimal(xenditRes.amount!);
+    const gatewayCurrency = xenditRes.currency!.trim().toUpperCase();
+    const expectedCurrency = refund.booking.currency.trim().toUpperCase();
+
+    if (!gatewayAmount.eq(refund.amount) || gatewayCurrency !== expectedCurrency) {
+      await this.auditService.log({
+        actorId: adminId,
+        actorRole: adminId ? 'ADMIN' : 'SYSTEM',
+        action: 'REFUND_GATEWAY_VALIDATION_FAILED',
+        entityType: 'Refund',
+        entityId: refundId,
+        newValues: {
+          reason: 'Gateway amount or currency mismatch',
+          gatewayStatus: gwStatus,
+          externalRefundId: xenditRes.id,
+          gatewayAmount: gatewayAmount.toString(),
+          gatewayCurrency,
+          expectedAmount: refund.amount.toString(),
+          expectedCurrency,
+        },
+      });
+      throw new BadRequestException(
+        `Xendit refund amount/currency mismatch (expected ${refund.amount.toString()} ${expectedCurrency}, got ${gatewayAmount.toString()} ${gatewayCurrency})`,
+      );
+    }
+
     if (gwStatus === 'SUCCEEDED') {
       return this.finalizeProcessedRefund(adminId ?? 'SYSTEM', refundId, {
         externalRefundId: xenditRes.id,
@@ -740,21 +1012,29 @@ export class RefundsService {
     }
 
     if (gwStatus === 'FAILED') {
-      await this.markRefundFailed(
+      const failureCode = xenditRes.failure_code?.trim() || 'GATEWAY_FAILED';
+      return this.markRefundFailed(
         adminId,
         refundId,
-        xenditRes.failure_code ?? 'Xendit refund failed',
+        `Xendit reported refund as FAILED (${failureCode})`,
+        failureCode,
+        xenditRes.id,
       );
-      throw new BadRequestException('Xendit reported refund as FAILED');
     }
 
-    const updated = await this.prisma.refund.update({
-      where: { id: refundId },
-      data: {
-        externalRefundId: xenditRes.id,
-        ...(adminId ? { processedBy: adminId } : {}),
-      },
-    });
+    let updated;
+    try {
+      updated = await this.prisma.refund.update({
+        where: { id: refundId },
+        data: {
+          externalRefundId: xenditRes.id,
+          processingStartedAt: null,
+          ...(adminId ? { processedBy: adminId } : {}),
+        },
+      });
+    } catch (error) {
+      this.rethrowIfExternalRefundConflict(error);
+    }
 
     await this.auditService.log({
       actorId: adminId,
@@ -774,36 +1054,11 @@ export class RefundsService {
     externalRefundId: string,
   ) {
     const authHeader = `Basic ${Buffer.from(`${this.xenditSecretKey}:`).toString('base64')}`;
-    const response = await fetch(
-      `https://api.xendit.co/refunds/${encodeURIComponent(externalRefundId)}`,
-      {
-        method: 'GET',
-        headers: { Authorization: authHeader },
-        signal: AbortSignal.timeout(XENDIT_HTTP_TIMEOUT_MS),
-      },
+    const xenditRes = await this.fetchXenditRefundById(
+      authHeader,
+      externalRefundId,
     );
-
-    if (!response.ok) {
-      throw new ServiceUnavailableException(
-        `Unable to reconcile Xendit refund ${externalRefundId} (HTTP ${response.status})`,
-      );
-    }
-
-    const xenditRes = (await response.json()) as XenditRefundResponse;
-    const gwStatus = xenditRes.status.toUpperCase();
-    if (gwStatus === 'SUCCEEDED') {
-      return this.finalizeProcessedRefund(adminId, refundId, {
-        externalRefundId: xenditRes.id,
-      });
-    }
-    if (gwStatus === 'FAILED') {
-      return this.markRefundFailed(
-        adminId,
-        refundId,
-        xenditRes.failure_code ?? 'Xendit refund failed',
-      );
-    }
-    return this.prisma.refund.findUnique({ where: { id: refundId } });
+    return this.applyXenditRefundGatewayState(adminId, refundId, xenditRes);
   }
 
   async submitPartnerRefundProof(
@@ -833,15 +1088,20 @@ export class RefundsService {
       );
     }
 
-    const updated = await this.prisma.refund.update({
-      where: { id: refund.id },
-      data: {
-        proofUrl: dto.proofUrl,
-        ...(dto.externalRefundId !== undefined
-          ? { externalRefundId: dto.externalRefundId.trim() }
-          : {}),
-      },
-    });
+    let updated;
+    try {
+      updated = await this.prisma.refund.update({
+        where: { id: refund.id },
+        data: {
+          proofUrl: dto.proofUrl,
+          ...(dto.externalRefundId !== undefined
+            ? { externalRefundId: dto.externalRefundId.trim() }
+            : {}),
+        },
+      });
+    } catch (error) {
+      this.rethrowIfExternalRefundConflict(error);
+    }
 
     await this.auditService.log({
       actorId: userId,
@@ -897,7 +1157,7 @@ export class RefundsService {
       );
     }
 
-    return this.prisma.$transaction(async (tx) => {
+    const result = await this.prisma.$transaction(async (tx) => {
       const claim = await tx.refund.updateMany({
         where: { id: refundId, status: RefundStatus.PENDING },
         data: {
@@ -939,11 +1199,13 @@ export class RefundsService {
       await this.notificationsService.create(
         {
           userId: refund.booking.customerId,
-          type: NotificationType.SYSTEM,
+          type: NotificationType.REFUND_REJECTED,
           title: 'Refund Request Rejected',
           message: `Your refund request for booking ${refund.booking.bookingCode} was rejected: ${reason.trim()}`,
           entityType: 'Refund',
           entityId: refund.id,
+          eventKey: `refund-rejected:${refund.id}`,
+          data: { bookingCode: refund.booking.bookingCode, reason: reason.trim() },
         },
         tx,
       );
@@ -962,25 +1224,72 @@ export class RefundsService {
 
       return updated;
     });
+
+    const customer = await this.prisma.user.findUnique({
+      where: { id: refund.booking.customerId },
+      select: { email: true, fullName: true },
+    });
+    if (customer) {
+      await this.mailService.sendRefundStatusNotification(
+        customer.email,
+        customer.fullName,
+        refund.booking.bookingCode,
+        refund.amount.toString(),
+        refund.booking.currency,
+        'REJECTED',
+        reason.trim(),
+      );
+    }
+
+    return result;
   }
 
   private async markRefundFailed(
     adminId: string | null,
     refundId: string,
     reason: string,
+    failureCode?: string,
+    externalRefundId?: string,
   ) {
     return this.prisma.$transaction(async (tx) => {
-      await tx.refund.updateMany({
-        where: { id: refundId, status: RefundStatus.PENDING },
-        data: {
-          status: RefundStatus.FAILED,
-          ...(adminId ? { processedBy: adminId } : {}),
-          processedAt: new Date(),
-        },
-      });
+      try {
+        await tx.refund.updateMany({
+          where: { id: refundId, status: RefundStatus.PENDING },
+          data: {
+            status: RefundStatus.FAILED,
+            processingStartedAt: null,
+            failureReason: reason,
+            ...(failureCode ? { failureCode } : {}),
+            ...(externalRefundId ? { externalRefundId } : {}),
+            ...(adminId ? { processedBy: adminId } : {}),
+            processedAt: new Date(),
+          },
+        });
+      } catch (error) {
+        this.rethrowIfExternalRefundConflict(error);
+      }
 
-      const updated = await tx.refund.findUnique({ where: { id: refundId } });
+      const updated = await tx.refund.findUnique({
+        where: { id: refundId },
+        include: { booking: { select: { bookingCode: true, customerId: true } } },
+      });
       if (updated) {
+        await this.notificationsService.notifyAdmins(
+          {
+            type: NotificationType.REFUND_FAILED,
+            title: 'Refund Processing Failed',
+            message: `Refund ${refundId} for booking ${updated.booking.bookingCode} failed: ${reason}`,
+            entityType: 'Refund',
+            entityId: refundId,
+            eventKey: `refund-failed:${refundId}:${failureCode ?? 'ERR'}`,
+            data: {
+              bookingCode: updated.booking.bookingCode,
+              failureCode: failureCode ?? null,
+            },
+          },
+          tx,
+        );
+
         await this.auditService.log(
           {
             actorId: adminId,
@@ -988,7 +1297,11 @@ export class RefundsService {
             action: 'REFUND_FAILED',
             entityType: 'Refund',
             entityId: refundId,
-            newValues: { reason },
+            newValues: {
+              reason,
+              ...(failureCode ? { failureCode } : {}),
+              ...(externalRefundId ? { externalRefundId } : {}),
+            },
           },
           tx,
         );
@@ -1008,18 +1321,24 @@ export class RefundsService {
   ) {
     const actorId = adminId === 'SYSTEM' ? null : adminId;
     return this.prisma.$transaction(async (tx) => {
-      const claim = await tx.refund.updateMany({
-        where: { id: refundId, status: RefundStatus.PENDING },
-        data: {
-          status: RefundStatus.PROCESSED,
-          ...(actorId ? { processedBy: actorId } : {}),
-          processedAt: new Date(),
-          ...(meta.externalRefundId !== undefined
-            ? { externalRefundId: meta.externalRefundId }
-            : {}),
-          ...(meta.proofUrl !== undefined ? { proofUrl: meta.proofUrl } : {}),
-        },
-      });
+      let claim: Prisma.BatchPayload;
+      try {
+        claim = await tx.refund.updateMany({
+          where: { id: refundId, status: RefundStatus.PENDING },
+          data: {
+            status: RefundStatus.PROCESSED,
+            processingStartedAt: null,
+            ...(actorId ? { processedBy: actorId } : {}),
+            processedAt: new Date(),
+            ...(meta.externalRefundId !== undefined
+              ? { externalRefundId: meta.externalRefundId }
+              : {}),
+            ...(meta.proofUrl !== undefined ? { proofUrl: meta.proofUrl } : {}),
+          },
+        });
+      } catch (error) {
+        this.rethrowIfExternalRefundConflict(error);
+      }
 
       if (claim.count !== 1) {
         throw new ConflictException('Refund was already processed concurrently');
@@ -1153,11 +1472,16 @@ export class RefundsService {
       await this.notificationsService.create(
         {
           userId: booking.customerId,
-          type: NotificationType.SYSTEM,
+          type: NotificationType.REFUND_PROCESSED,
           title: 'Refund Processed',
           message: `Your refund of ${booking.currency} ${refund.amount.toString()} for booking ${booking.bookingCode} has been processed.`,
           entityType: 'Refund',
           entityId: refund.id,
+          eventKey: `refund-processed:${refund.id}`,
+          data: {
+            bookingCode: booking.bookingCode,
+            amount: refund.amount.toString(),
+          },
         },
         tx,
       );

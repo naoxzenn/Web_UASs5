@@ -6,6 +6,7 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import {
+  NotificationType,
   PartnerApplicationStatus,
   PartnerStatus,
   PartnerVerificationStatus,
@@ -14,6 +15,7 @@ import {
 import { toSlug } from '../../common/utils/slug.util.js';
 import { PrismaService } from '../../database/prisma.service.js';
 import { AuditService } from '../audit/audit.service.js';
+import { NotificationsService } from '../notifications/notifications.service.js';
 import type {
   CreatePartnerApplicationDto,
   UpdatePartnerApplicationDto,
@@ -25,6 +27,7 @@ export class PartnersService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly auditService: AuditService,
+    private readonly notificationsService: NotificationsService,
   ) {}
 
   async applyAsPartner(userId: string, dto: CreatePartnerApplicationDto) {
@@ -69,6 +72,27 @@ export class PartnersService {
       entityType: 'PartnerApplication',
       entityId: application.id,
       newValues: { businessName: application.businessName },
+    });
+
+    await this.notificationsService.create({
+      userId,
+      type: NotificationType.PARTNER_APPLICATION_SUBMITTED,
+      title: 'Partner Application Submitted',
+      message: `Your partner application for "${application.businessName}" has been received and is pending review.`,
+      entityType: 'PartnerApplication',
+      entityId: application.id,
+      eventKey: `partner-app-submitted:${application.id}`,
+      data: { businessName: application.businessName },
+    });
+
+    await this.notificationsService.notifyAdmins({
+      type: NotificationType.PARTNER_APPLICATION_SUBMITTED,
+      title: 'New Partner Application',
+      message: `New partner application submitted for "${application.businessName}" (${application.city}, ${application.province}).`,
+      entityType: 'PartnerApplication',
+      entityId: application.id,
+      eventKey: `partner-app-submitted:${application.id}`,
+      data: { businessName: application.businessName },
     });
 
     return application;
@@ -158,6 +182,16 @@ export class PartnersService {
       action: 'PARTNER_APPLICATION_RESUBMITTED',
       entityType: 'PartnerApplication',
       entityId: applicationId,
+    });
+
+    await this.notificationsService.notifyAdmins({
+      type: NotificationType.PARTNER_APPLICATION_SUBMITTED,
+      title: 'Partner Application Resubmitted',
+      message: `Partner application for "${updated.businessName}" has been updated and resubmitted for review.`,
+      entityType: 'PartnerApplication',
+      entityId: applicationId,
+      eventKey: `partner-app-resubmitted:${applicationId}:${updated.updatedAt.getTime()}`,
+      data: { businessName: updated.businessName },
     });
 
     return updated;
@@ -256,6 +290,34 @@ export class PartnersService {
     });
 
     return updated;
+  }
+
+  async listActiveCancellationPolicies(userId: string) {
+    const partner = await this.prisma.partner.findUnique({ where: { userId } });
+    if (!partner) {
+      throw new ForbiddenException('Partner profile required');
+    }
+    if (
+      partner.status !== PartnerStatus.ACTIVE ||
+      partner.verificationStatus === PartnerVerificationStatus.SUSPENDED
+    ) {
+      throw new ForbiddenException(
+        'Suspended or inactive partner cannot access cancellation policies',
+      );
+    }
+
+    return this.prisma.cancellationPolicy.findMany({
+      where: { isActive: true },
+      select: {
+        id: true,
+        name: true,
+        description: true,
+        freeCancelHoursBefore: true,
+        refundPercentage: true,
+        isDefault: true,
+      },
+      orderBy: [{ isDefault: 'desc' }, { name: 'asc' }],
+    });
   }
 
   async generateUniqueSlug(businessName: string): Promise<string> {

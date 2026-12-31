@@ -8,6 +8,7 @@ import {
 import {
   CommissionStatus,
   LedgerEntryType,
+  NotificationType,
   PartnerPaymentConfirmationStatus,
   PartnerStatus,
   PartnerVerificationStatus,
@@ -19,6 +20,7 @@ import {
 import { buildPaginatedResult } from '../../common/dto/pagination.dto.js';
 import { PrismaService } from '../../database/prisma.service.js';
 import { AuditService } from '../audit/audit.service.js';
+import { NotificationsService } from '../notifications/notifications.service.js';
 import type {
   PartnerCommissionsQueryDto,
   PartnerLedgerQueryDto,
@@ -48,6 +50,7 @@ export class CommissionsService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly auditService: AuditService,
+    private readonly notificationsService: NotificationsService,
   ) {}
 
   calculateCommission(
@@ -254,6 +257,20 @@ export class CommissionsService {
         tx,
       );
 
+      await this.notificationsService.create(
+        {
+          userId: booking.customerId,
+          type: NotificationType.REMAINING_PAYMENT_REPORTED,
+          title: 'Remaining Payment Reported',
+          message: `Partner reported receipt of remaining payment (${booking.currency} ${reportedAmount.toString()}) for booking ${booking.bookingCode}.`,
+          entityType: 'Booking',
+          entityId: booking.id,
+          eventKey: `remaining-reported:${confirmation.id}`,
+          data: { bookingCode: booking.bookingCode, amount: reportedAmount.toString() },
+        },
+        tx,
+      );
+
       return confirmation;
     });
   }
@@ -353,6 +370,23 @@ export class CommissionsService {
           entityId: confirmation.id,
           newValues: {
             bookingId: booking.id,
+            amount: confirmation.amount.toString(),
+          },
+        },
+        tx,
+      );
+
+      await this.notificationsService.create(
+        {
+          userId: booking.customerId,
+          type: NotificationType.REMAINING_PAYMENT_VERIFIED,
+          title: 'Remaining Payment Verified',
+          message: `Your direct remaining payment (${booking.currency} ${confirmation.amount.toString()}) for booking ${booking.bookingCode} has been verified.`,
+          entityType: 'Booking',
+          entityId: booking.id,
+          eventKey: `remaining-verified:${confirmation.id}`,
+          data: {
+            bookingCode: booking.bookingCode,
             amount: confirmation.amount.toString(),
           },
         },
@@ -510,12 +544,7 @@ export class CommissionsService {
   }
 
   async getPartnerFinanceSummary(userId: string) {
-    const partner = await this.prisma.partner.findUnique({
-      where: { userId },
-    });
-    if (!partner) {
-      throw new ForbiddenException('Partner profile required');
-    }
+    const partner = await this.getActivePartnerByUserId(userId);
 
     const [
       platformLedgerAgg,
@@ -582,12 +611,7 @@ export class CommissionsService {
     userId: string,
     query: PartnerCommissionsQueryDto,
   ) {
-    const partner = await this.prisma.partner.findUnique({
-      where: { userId },
-    });
-    if (!partner) {
-      throw new ForbiddenException('Partner profile required');
-    }
+    const partner = await this.getActivePartnerByUserId(userId);
 
     const where: Prisma.CommissionWhereInput = {
       partnerId: partner.id,
@@ -623,12 +647,7 @@ export class CommissionsService {
   }
 
   async listPartnerLedger(userId: string, query: PartnerLedgerQueryDto) {
-    const partner = await this.prisma.partner.findUnique({
-      where: { userId },
-    });
-    if (!partner) {
-      throw new ForbiddenException('Partner profile required');
-    }
+    const partner = await this.getActivePartnerByUserId(userId);
 
     const where: Prisma.PartnerLedgerEntryWhereInput = {
       partnerId: partner.id,

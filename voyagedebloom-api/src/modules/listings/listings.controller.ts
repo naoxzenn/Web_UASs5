@@ -17,10 +17,12 @@ import {
 } from '../../common/decorators/current-user.decorator.js';
 import { Roles } from '../../common/decorators/roles.decorator.js';
 import {
+  AddListingImageDto,
   CreateListingDto,
   CreateRoomTypeDto,
   PartnerListingsQueryDto,
   UpdateListingDto,
+  UpdateListingImageDto,
   UpdateRoomTypeDto,
 } from './dto/listing.dto.js';
 import { ListingsService } from './listings.service.js';
@@ -117,5 +119,45 @@ export class ListingsController {
     @Body() dto: UpdateRoomTypeDto,
   ) {
     return this.listingsService.updateRoomType(user.id, id, roomTypeId, dto);
+  }
+
+  @Post(':id/images')
+  @ApiOperation({ summary: 'Attach a signed-uploaded Cloudinary image to a listing' })
+  addImage(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: AddListingImageDto,
+  ) {
+    return this.listingsService.addListingImage(user.id, id, dto);
+  }
+
+  @Get(':id/images')
+  @ApiOperation({ summary: 'List images of a partner own listing' })
+  listImages(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('id', ParseUUIDPipe) id: string,
+  ) {
+    return this.listingsService.listListingImages(user.id, id);
+  }
+
+  @Patch(':id/images/:imageId')
+  @ApiOperation({ summary: 'Update listing image order, altText, or primary flag' })
+  updateImage(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Param('imageId', ParseUUIDPipe) imageId: string,
+    @Body() dto: UpdateListingImageDto,
+  ) {
+    return this.listingsService.updateListingImage(user.id, id, imageId, dto);
+  }
+
+  @Delete(':id/images/:imageId')
+  @ApiOperation({ summary: 'Delete listing image from DB and safely from Cloudinary' })
+  deleteImage(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Param('imageId', ParseUUIDPipe) imageId: string,
+  ) {
+    return this.listingsService.deleteListingImage(user.id, id, imageId);
   }
 }

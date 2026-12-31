@@ -39,6 +39,13 @@ export const envSchema = z.object({
   CLOUDINARY_API_SECRET: emptyToUndefined(z.string().optional()),
 
   TURNSTILE_SECRET_KEY: emptyToUndefined(z.string().optional()),
+  TURNSTILE_ENFORCE: emptyToUndefined(
+    z
+      .enum(['true', 'false'])
+      .default('false')
+      .transform((val) => val === 'true'),
+  ),
+  TURNSTILE_ALLOWED_HOSTNAMES: emptyToUndefined(z.string().optional()),
 
   OBSERVE_APP_KEY: emptyToUndefined(z.string().optional()),
   OBSERVE_APP_SECRET: emptyToUndefined(z.string().optional()),
@@ -68,6 +75,12 @@ export function validateEnv(config: Record<string, unknown>): EnvConfig {
         'DATABASE_URL must not use the MySQL superuser "root"; use the application user "voyage_app"',
       );
     }
+  }
+
+  if (data.TURNSTILE_ENFORCE && !data.TURNSTILE_SECRET_KEY) {
+    throw new Error(
+      'TURNSTILE_SECRET_KEY is required when TURNSTILE_ENFORCE=true',
+    );
   }
 
   if (data.NODE_ENV === 'production') {

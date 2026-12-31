@@ -31,6 +31,8 @@ export interface AppConfiguration {
   };
   turnstile: {
     secretKey?: string;
+    enforce: boolean;
+    allowedHostnames: string[];
   };
 }
 
@@ -77,6 +79,11 @@ export function buildConfiguration(): AppConfiguration {
     },
     turnstile: {
       secretKey: process.env.TURNSTILE_SECRET_KEY,
+      enforce: process.env.TURNSTILE_ENFORCE === 'true',
+      allowedHostnames: (process.env.TURNSTILE_ALLOWED_HOSTNAMES ?? '')
+        .split(',')
+        .map((h) => h.trim().toLowerCase())
+        .filter((h) => h.length > 0),
     },
   };
 }

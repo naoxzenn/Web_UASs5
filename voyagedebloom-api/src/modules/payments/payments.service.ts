@@ -763,11 +763,26 @@ export class PaymentsService {
         await this.notificationsService.create(
           {
             userId: booking.customerId,
-            type: NotificationType.PAYMENT_CONFIRMED,
+            type: NotificationType.PAYMENT_LATE_REFUND_REQUIRED,
             title: 'Late Payment Received — Refund Queued',
             message: `DP payment for expired/cancelled booking ${booking.bookingCode} was received and queued for refund review.`,
             entityType: 'Booking',
             entityId: booking.id,
+            eventKey: `payment-late-customer:${payment.id}`,
+            data: { bookingCode: booking.bookingCode, refundId: refund.id },
+          },
+          tx,
+        );
+
+        await this.notificationsService.notifyAdmins(
+          {
+            type: NotificationType.PAYMENT_LATE_REFUND_REQUIRED,
+            title: 'Late DP Payment Requires Refund',
+            message: `Late DP payment for ${booking.bookingCode} (${booking.currency} ${payment.amount.toString()}) was received after booking became ${currentBooking?.status ?? 'NON_PAYABLE'}.`,
+            entityType: 'Refund',
+            entityId: refund.id,
+            eventKey: `payment-late-admin:${payment.id}`,
+            data: { bookingId: booking.id, refundId: refund.id },
           },
           tx,
         );
@@ -843,6 +858,20 @@ export class PaymentsService {
               reason: 'DP payment expired via Xendit',
             },
           });
+
+          await this.notificationsService.create(
+            {
+              userId: payment.booking.customerId,
+              type: NotificationType.PAYMENT_EXPIRED,
+              title: 'DP Payment Expired',
+              message: `Your DP payment invoice for booking ${payment.booking.bookingCode} has expired.`,
+              entityType: 'Booking',
+              entityId: payment.booking.id,
+              eventKey: `payment-expired:${payment.id}`,
+              data: { bookingCode: payment.booking.bookingCode },
+            },
+            tx,
+          );
         }
 
         if (webhookEventId) {
@@ -884,6 +913,20 @@ export class PaymentsService {
               bookingId: payment.booking.id,
               xenditInvoiceId: payload.id,
             },
+          },
+          tx,
+        );
+
+        await this.notificationsService.create(
+          {
+            userId: payment.booking.customerId,
+            type: NotificationType.PAYMENT_FAILED,
+            title: 'DP Payment Failed',
+            message: `Your DP payment for booking ${payment.booking.bookingCode} failed. Please retry before the deadline.`,
+            entityType: 'Booking',
+            entityId: payment.booking.id,
+            eventKey: `payment-failed:${payment.id}`,
+            data: { bookingCode: payment.booking.bookingCode },
           },
           tx,
         );

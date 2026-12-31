@@ -75,4 +75,13 @@ export class PartnersController {
   ) {
     return this.partnersService.updateMyPartnerProfile(user.id, dto);
   }
+
+  @Roles(UserRole.PARTNER)
+  @Get('me/cancellation-policies')
+  @ApiOperation({
+    summary: 'List active master cancellation policies available for listings',
+  })
+  listCancellationPolicies(@CurrentUser() user: AuthenticatedUser) {
+    return this.partnersService.listActiveCancellationPolicies(user.id);
+  }
 }

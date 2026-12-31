@@ -5,8 +5,6 @@ import {
   Injectable,
   Logger,
   NotFoundException,
-  type OnModuleDestroy,
-  type OnModuleInit,
 } from '@nestjs/common';
 import {
   BookingStatus,
@@ -71,12 +69,10 @@ export const ALLOWED_BOOKING_TRANSITIONS: Record<BookingStatus, BookingStatus[]>
 const INSTANT_PAYMENT_DEADLINE_MS = 30 * 60 * 1000;
 const REQUEST_PARTNER_DEADLINE_MS = 12 * 60 * 60 * 1000;
 const REQUEST_PAYMENT_DEADLINE_MS = 2 * 60 * 60 * 1000;
-const EXPIRATION_CHECK_INTERVAL_MS = 60 * 1000;
 
 @Injectable()
-export class BookingsService implements OnModuleInit, OnModuleDestroy {
+export class BookingsService {
   private readonly logger = new Logger(BookingsService.name);
-  private expirationTimer: NodeJS.Timeout | null = null;
   private isExpiring = false;
 
   constructor(
@@ -87,28 +83,6 @@ export class BookingsService implements OnModuleInit, OnModuleDestroy {
     private readonly mailService: MailService,
     private readonly auditService: AuditService,
   ) {}
-
-  onModuleInit(): void {
-    if (process.env.NODE_ENV === 'test') {
-      return;
-    }
-    this.expirationTimer = setInterval(() => {
-      void this.expireOverdueBookings().catch((err: unknown) => {
-        this.logger.error(
-          'Scheduled booking expiration failed',
-          err instanceof Error ? err.stack : String(err),
-        );
-      });
-    }, EXPIRATION_CHECK_INTERVAL_MS);
-    this.expirationTimer.unref();
-  }
-
-  onModuleDestroy(): void {
-    if (this.expirationTimer) {
-      clearInterval(this.expirationTimer);
-      this.expirationTimer = null;
-    }
-  }
 
   assertValidTransition(from: BookingStatus, to: BookingStatus): void {
     const allowed = ALLOWED_BOOKING_TRANSITIONS[from] ?? [];
@@ -369,6 +343,7 @@ export class BookingsService implements OnModuleInit, OnModuleDestroy {
           serviceSnapshot: serviceSnapshot as Prisma.InputJsonValue,
           cancellationPolicySnapshot: listing.cancellationPolicy
             ? ({
+                id: listing.cancellationPolicy.id,
                 name: listing.cancellationPolicy.name,
                 description: listing.cancellationPolicy.description,
                 freeCancelHoursBefore:
@@ -570,6 +545,7 @@ export class BookingsService implements OnModuleInit, OnModuleDestroy {
   ) {
     const booking = await this.prisma.booking.findUnique({
       where: { id: bookingId },
+      include: { partner: { select: { userId: true } } },
     });
     if (!booking) {
       throw new NotFoundException('Booking not found');
@@ -630,6 +606,26 @@ export class BookingsService implements OnModuleInit, OnModuleDestroy {
           entityId: booking.id,
           oldValues: { status: booking.status },
           newValues: { status: targetStatus, ...evaluation },
+        },
+        tx,
+      );
+
+      await this.notificationsService.create(
+        {
+          userId: booking.partner.userId,
+          type:
+            targetStatus === BookingStatus.CANCELLED
+              ? NotificationType.BOOKING_CANCELLED
+              : NotificationType.BOOKING_CANCELLATION_REQUESTED,
+          title:
+            targetStatus === BookingStatus.CANCELLED
+              ? 'Booking Cancelled by Customer'
+              : 'Booking Cancellation Requested',
+          message: `Booking ${booking.bookingCode} status updated to ${targetStatus}.`,
+          entityType: 'Booking',
+          entityId: booking.id,
+          eventKey: `booking-customer-cancel:${booking.id}:${targetStatus}`,
+          data: { bookingCode: booking.bookingCode, reason: cancelReason },
         },
         tx,
       );
@@ -909,6 +905,7 @@ export class BookingsService implements OnModuleInit, OnModuleDestroy {
 
     const booking = await this.prisma.booking.findUnique({
       where: { id: bookingId },
+      include: { partner: { select: { userId: true } } },
     });
     if (!booking) {
       throw new NotFoundException('Booking not found');
@@ -956,6 +953,34 @@ export class BookingsService implements OnModuleInit, OnModuleDestroy {
         tx,
       );
 
+      if (
+        targetStatus === BookingStatus.IN_PROGRESS ||
+        targetStatus === BookingStatus.COMPLETED
+      ) {
+        await this.notificationsService.create(
+          {
+            userId: booking.customerId,
+            type:
+              targetStatus === BookingStatus.IN_PROGRESS
+                ? NotificationType.BOOKING_STARTED
+                : NotificationType.BOOKING_COMPLETED,
+            title:
+              targetStatus === BookingStatus.IN_PROGRESS
+                ? 'Your Booking Has Started'
+                : 'Your Booking is Completed',
+            message:
+              targetStatus === BookingStatus.IN_PROGRESS
+                ? `Your booking ${booking.bookingCode} is now IN_PROGRESS. Enjoy your journey!`
+                : `Your booking ${booking.bookingCode} is COMPLETED. You can now leave a review!`,
+            entityType: 'Booking',
+            entityId: booking.id,
+            eventKey: `booking-transition:${booking.id}:${targetStatus}`,
+            data: { bookingCode: booking.bookingCode },
+          },
+          tx,
+        );
+      }
+
       return updated;
     });
   }
@@ -983,12 +1008,19 @@ export class BookingsService implements OnModuleInit, OnModuleDestroy {
       });
 
       for (const b of overdueConfirmations) {
-        const expired = await this.expireSingleBooking(
-          b,
-          BookingStatus.PENDING_CONFIRMATION,
-          'Partner response deadline (12h) expired',
-        );
-        if (expired) expiredConfirmationCount++;
+        try {
+          const expired = await this.expireSingleBooking(
+            b,
+            BookingStatus.PENDING_CONFIRMATION,
+            'Partner response deadline (12h) expired',
+          );
+          if (expired) expiredConfirmationCount++;
+        } catch (err) {
+          this.logger.error(
+            `Failed to expire PENDING_CONFIRMATION booking ${b.id}`,
+            err instanceof Error ? err.stack : String(err),
+          );
+        }
       }
 
       const overduePayments = await this.prisma.booking.findMany({
@@ -1000,12 +1032,19 @@ export class BookingsService implements OnModuleInit, OnModuleDestroy {
       });
 
       for (const b of overduePayments) {
-        const expired = await this.expireSingleBooking(
-          b,
-          BookingStatus.PENDING_PAYMENT,
-          'DP payment deadline expired',
-        );
-        if (expired) expiredPaymentCount++;
+        try {
+          const expired = await this.expireSingleBooking(
+            b,
+            BookingStatus.PENDING_PAYMENT,
+            'DP payment deadline expired',
+          );
+          if (expired) expiredPaymentCount++;
+        } catch (err) {
+          this.logger.error(
+            `Failed to expire PENDING_PAYMENT booking ${b.id}`,
+            err instanceof Error ? err.stack : String(err),
+          );
+        }
       }
 
       return { expiredConfirmationCount, expiredPaymentCount };
@@ -1067,6 +1106,7 @@ export class BookingsService implements OnModuleInit, OnModuleDestroy {
           message: `Booking ${booking.bookingCode} has expired: ${reason}`,
           entityType: 'Booking',
           entityId: booking.id,
+          eventKey: `booking-expired:${booking.id}`,
         },
         tx,
       );

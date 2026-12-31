@@ -14,6 +14,7 @@ import {
   Prisma,
   PublicationStatus,
   UserRole,
+  UserStatus,
 } from '@prisma/client';
 import {
   buildPaginatedResult,
@@ -21,15 +22,21 @@ import {
 } from '../../common/dto/pagination.dto.js';
 import { PrismaService } from '../../database/prisma.service.js';
 import { AuditService } from '../audit/audit.service.js';
+import { MailService } from '../mail/mail.service.js';
 import { NotificationsService } from '../notifications/notifications.service.js';
 import { PartnersService } from '../partners/partners.service.js';
 import type {
   AdminBookingsQueryDto,
+  AdminCancellationPoliciesQueryDto,
   AdminCommissionsQueryDto,
   AdminLedgerQueryDto,
   AdminListingsQueryDto,
+  CreateCancellationPolicyDto,
   ModerateListingDto,
+  ReactivatePartnerDto,
   ReviewPartnerApplicationDto,
+  SuspendPartnerDto,
+  UpdateCancellationPolicyDto,
   UpdateUserStatusDto,
 } from './dto/admin.dto.js';
 
@@ -40,6 +47,7 @@ export class AdminService {
     private readonly partnersService: PartnersService,
     private readonly notificationsService: NotificationsService,
     private readonly auditService: AuditService,
+    private readonly mailService: MailService,
   ) {}
 
   async getDashboardStats() {
@@ -125,37 +133,305 @@ export class AdminService {
   ) {
     const user = await this.prisma.user.findUnique({
       where: { id: targetUserId },
+      include: {
+        partner: {
+          select: { id: true, status: true, verificationStatus: true },
+        },
+      },
     });
     if (!user) {
       throw new NotFoundException('User not found');
     }
 
-    const updated = await this.prisma.user.update({
-      where: { id: targetUserId },
-      data: {
-        status: dto.status,
-        ...(dto.role ? { role: dto.role } : {}),
-      },
-      select: {
-        id: true,
-        email: true,
-        fullName: true,
-        role: true,
-        status: true,
+    return this.prisma.$transaction(async (tx) => {
+      const updated = await tx.user.update({
+        where: { id: targetUserId },
+        data: {
+          status: dto.status,
+          ...(dto.role ? { role: dto.role } : {}),
+        },
+        select: {
+          id: true,
+          email: true,
+          fullName: true,
+          role: true,
+          status: true,
+        },
+      });
+
+      // Keep Partner.status consistent when suspending a user who owns a Partner profile
+      if (
+        dto.status === UserStatus.SUSPENDED &&
+        user.partner &&
+        user.partner.status !== PartnerStatus.SUSPENDED
+      ) {
+        await tx.partner.update({
+          where: { id: user.partner.id },
+          data: {
+            status: PartnerStatus.SUSPENDED,
+            verificationStatus: PartnerVerificationStatus.SUSPENDED,
+          },
+        });
+      }
+
+      await this.auditService.log(
+        {
+          actorId: adminId,
+          actorRole: 'ADMIN',
+          action: 'ADMIN_USER_UPDATED',
+          entityType: 'User',
+          entityId: targetUserId,
+          oldValues: {
+            status: user.status,
+            role: user.role,
+            ...(user.partner ? { partnerStatus: user.partner.status } : {}),
+          },
+          newValues: {
+            status: updated.status,
+            role: updated.role,
+            ...(dto.status === UserStatus.SUSPENDED && user.partner
+              ? { partnerStatus: PartnerStatus.SUSPENDED }
+              : {}),
+          },
+        },
+        tx,
+      );
+
+      return updated;
+    });
+  }
+
+  async suspendPartner(
+    adminId: string,
+    partnerId: string,
+    dto: SuspendPartnerDto,
+  ) {
+    const reason = dto.reason.trim();
+    if (reason.length < 3) {
+      throw new BadRequestException(
+        'Suspension reason must be at least 3 non-whitespace characters',
+      );
+    }
+
+    const partner = await this.prisma.partner.findUnique({
+      where: { id: partnerId },
+      include: {
+        user: { select: { id: true, email: true, fullName: true, status: true } },
       },
     });
+    if (!partner) {
+      throw new NotFoundException('Partner not found');
+    }
 
-    await this.auditService.log({
-      actorId: adminId,
-      actorRole: 'ADMIN',
-      action: 'ADMIN_USER_UPDATED',
-      entityType: 'User',
-      entityId: targetUserId,
-      oldValues: { status: user.status, role: user.role },
-      newValues: { status: updated.status, role: updated.role },
+    if (
+      partner.status === PartnerStatus.SUSPENDED &&
+      partner.verificationStatus === PartnerVerificationStatus.SUSPENDED
+    ) {
+      return {
+        idempotent: true,
+        partner: {
+          id: partner.id,
+          userId: partner.userId,
+          businessName: partner.businessName,
+          status: partner.status,
+          verificationStatus: partner.verificationStatus,
+          updatedAt: partner.updatedAt,
+        },
+      };
+    }
+
+    const now = new Date();
+    const updatedPartner = await this.prisma.$transaction(async (tx) => {
+      const claim = await tx.partner.updateMany({
+        where: { id: partnerId, status: partner.status },
+        data: {
+          status: PartnerStatus.SUSPENDED,
+          verificationStatus: PartnerVerificationStatus.SUSPENDED,
+        },
+      });
+      if (claim.count !== 1) {
+        throw new ConflictException(
+          'Partner status was modified concurrently; please retry',
+        );
+      }
+
+      const fresh = await tx.partner.findUnique({
+        where: { id: partnerId },
+        select: {
+          id: true,
+          userId: true,
+          businessName: true,
+          status: true,
+          verificationStatus: true,
+          updatedAt: true,
+        },
+      });
+
+      await this.notificationsService.create(
+        {
+          userId: partner.userId,
+          type: NotificationType.SYSTEM,
+          title: 'Partner Account Suspended',
+          message: `Your partner profile "${partner.businessName}" has been suspended. Reason: ${reason}`,
+          entityType: 'Partner',
+          entityId: partner.id,
+          eventKey: `partner-suspended:${partner.id}:${now.getTime()}`,
+          data: { partnerId: partner.id, reason },
+        },
+        tx,
+      );
+
+      await this.auditService.log(
+        {
+          actorId: adminId,
+          actorRole: 'ADMIN',
+          action: 'PARTNER_SUSPENDED',
+          entityType: 'Partner',
+          entityId: partner.id,
+          oldValues: {
+            status: partner.status,
+            verificationStatus: partner.verificationStatus,
+          },
+          newValues: {
+            status: PartnerStatus.SUSPENDED,
+            verificationStatus: PartnerVerificationStatus.SUSPENDED,
+            reason,
+            userId: partner.userId,
+          },
+        },
+        tx,
+      );
+
+      return fresh;
     });
 
-    return updated;
+    await this.mailService.sendEmail({
+      to: partner.operationalEmail,
+      subject: `Partner Account Suspended: ${partner.businessName}`,
+      html: `<p>Hello ${partner.contactPerson ?? partner.user.fullName},</p><p>Your partner profile <strong>${partner.businessName}</strong> has been suspended.</p><p>Reason: ${reason}</p>`,
+    });
+
+    return {
+      idempotent: false,
+      partner: updatedPartner,
+    };
+  }
+
+  async reactivatePartner(
+    adminId: string,
+    partnerId: string,
+    dto: ReactivatePartnerDto,
+  ) {
+    const partner = await this.prisma.partner.findUnique({
+      where: { id: partnerId },
+      include: {
+        user: { select: { id: true, email: true, fullName: true, status: true } },
+      },
+    });
+    if (!partner) {
+      throw new NotFoundException('Partner not found');
+    }
+
+    if (partner.user.status === UserStatus.SUSPENDED) {
+      throw new BadRequestException(
+        'Cannot reactivate partner while the underlying user account is SUSPENDED; reactivate user status first',
+      );
+    }
+
+    if (
+      partner.status === PartnerStatus.ACTIVE &&
+      partner.verificationStatus === PartnerVerificationStatus.VERIFIED
+    ) {
+      return {
+        idempotent: true,
+        partner: {
+          id: partner.id,
+          userId: partner.userId,
+          businessName: partner.businessName,
+          status: partner.status,
+          verificationStatus: partner.verificationStatus,
+          updatedAt: partner.updatedAt,
+        },
+      };
+    }
+
+    const now = new Date();
+    const notes = dto.notes?.trim() || null;
+
+    const updatedPartner = await this.prisma.$transaction(async (tx) => {
+      const claim = await tx.partner.updateMany({
+        where: { id: partnerId, status: partner.status },
+        data: {
+          status: PartnerStatus.ACTIVE,
+          verificationStatus: PartnerVerificationStatus.VERIFIED,
+        },
+      });
+      if (claim.count !== 1) {
+        throw new ConflictException(
+          'Partner status was modified concurrently; please retry',
+        );
+      }
+
+      const fresh = await tx.partner.findUnique({
+        where: { id: partnerId },
+        select: {
+          id: true,
+          userId: true,
+          businessName: true,
+          status: true,
+          verificationStatus: true,
+          updatedAt: true,
+        },
+      });
+
+      await this.notificationsService.create(
+        {
+          userId: partner.userId,
+          type: NotificationType.SYSTEM,
+          title: 'Partner Account Reactivated',
+          message: `Your partner profile "${partner.businessName}" has been reactivated and can now resume operations.`,
+          entityType: 'Partner',
+          entityId: partner.id,
+          eventKey: `partner-reactivated:${partner.id}:${now.getTime()}`,
+          data: { partnerId: partner.id, ...(notes ? { notes } : {}) },
+        },
+        tx,
+      );
+
+      await this.auditService.log(
+        {
+          actorId: adminId,
+          actorRole: 'ADMIN',
+          action: 'PARTNER_REACTIVATED',
+          entityType: 'Partner',
+          entityId: partner.id,
+          oldValues: {
+            status: partner.status,
+            verificationStatus: partner.verificationStatus,
+          },
+          newValues: {
+            status: PartnerStatus.ACTIVE,
+            verificationStatus: PartnerVerificationStatus.VERIFIED,
+            ...(notes ? { notes } : {}),
+            userId: partner.userId,
+          },
+        },
+        tx,
+      );
+
+      return fresh;
+    });
+
+    await this.mailService.sendEmail({
+      to: partner.operationalEmail,
+      subject: `Partner Account Reactivated: ${partner.businessName}`,
+      html: `<p>Hello ${partner.contactPerson ?? partner.user.fullName},</p><p>Your partner profile <strong>${partner.businessName}</strong> has been reactivated.</p>${notes ? `<p>Notes: ${notes}</p>` : ''}`,
+    });
+
+    return {
+      idempotent: false,
+      partner: updatedPartner,
+    };
   }
 
   async listPartnerApplications(query: PaginationQueryDto) {
@@ -235,6 +511,7 @@ export class AdminService {
             message: reason,
             entityType: 'PartnerApplication',
             entityId: applicationId,
+            eventKey: `partner-app-rejected:${applicationId}`,
           },
           tx,
         );
@@ -253,6 +530,15 @@ export class AdminService {
 
         return updated;
       });
+
+      await this.mailService.sendPartnerApplicationStatusNotification(
+        application.operationalEmail,
+        application.contactPerson,
+        application.businessName,
+        false,
+        reason,
+      );
+
       return rejected;
     }
 
@@ -260,7 +546,7 @@ export class AdminService {
       application.businessName,
     );
 
-    return this.prisma.$transaction(async (tx) => {
+    const partnerResult = await this.prisma.$transaction(async (tx) => {
       const claimed = await tx.partnerApplication.updateMany({
         where: {
           id: applicationId,
@@ -309,6 +595,7 @@ export class AdminService {
           message: `Congratulations! ${partner.businessName} is now an approved Voyage de Bloom partner.`,
           entityType: 'Partner',
           entityId: partner.id,
+          eventKey: `partner-app-approved:${applicationId}`,
         },
         tx,
       );
@@ -326,6 +613,15 @@ export class AdminService {
 
       return partner;
     });
+
+    await this.mailService.sendPartnerApplicationStatusNotification(
+      application.operationalEmail,
+      application.contactPerson,
+      application.businessName,
+      true,
+    );
+
+    return partnerResult;
   }
 
   async listListings(query: AdminListingsQueryDto) {
@@ -465,6 +761,7 @@ export class AdminService {
           message: `Your listing "${listing.title}" is now ${dto.status}.`,
           entityType: 'Listing',
           entityId: listingId,
+          eventKey: `listing-moderated:${listingId}:${dto.status}:${Date.now()}`,
         },
         tx,
       );
@@ -741,5 +1038,269 @@ export class AdminService {
       this.prisma.auditLog.count(),
     ]);
     return buildPaginatedResult(items, total, query.page, query.limit);
+  }
+
+  // ==========================================
+  // CANCELLATION POLICY MANAGEMENT
+  // ==========================================
+
+  async createCancellationPolicy(
+    adminId: string,
+    dto: CreateCancellationPolicyDto,
+  ) {
+    const name = dto.name.trim();
+    const description = dto.description.trim();
+    const isActive = dto.isActive ?? true;
+    const isDefault = dto.isDefault ?? false;
+
+    if (isDefault && !isActive) {
+      throw new BadRequestException(
+        'An inactive cancellation policy cannot be set as default',
+      );
+    }
+
+    try {
+      return await this.prisma.$transaction(async (tx) => {
+        if (isDefault) {
+          await tx.cancellationPolicy.updateMany({
+            where: { isDefault: true },
+            data: { isDefault: false },
+          });
+        }
+
+        const created = await tx.cancellationPolicy.create({
+          data: {
+            name,
+            description,
+            freeCancelHoursBefore: dto.freeCancelHoursBefore,
+            refundPercentage: new Prisma.Decimal(
+              dto.refundPercentage,
+            ).toDecimalPlaces(2, Prisma.Decimal.ROUND_HALF_UP),
+            isDefault,
+            isActive,
+          },
+        });
+
+        await this.auditService.log(
+          {
+            actorId: adminId,
+            actorRole: 'ADMIN',
+            action: 'CANCELLATION_POLICY_CREATED',
+            entityType: 'CancellationPolicy',
+            entityId: created.id,
+            newValues: {
+              name: created.name,
+              freeCancelHoursBefore: created.freeCancelHoursBefore,
+              refundPercentage: created.refundPercentage.toString(),
+              isDefault: created.isDefault,
+              isActive: created.isActive,
+            },
+          },
+          tx,
+        );
+
+        return created;
+      });
+    } catch (error) {
+      if (
+        error instanceof Prisma.PrismaClientKnownRequestError &&
+        error.code === 'P2002'
+      ) {
+        throw new ConflictException(
+          `Cancellation policy with name "${name}" already exists`,
+        );
+      }
+      throw error;
+    }
+  }
+
+  async listCancellationPolicies(query: AdminCancellationPoliciesQueryDto) {
+    const skip = (query.page - 1) * query.limit;
+    const where: Prisma.CancellationPolicyWhereInput = {
+      ...(query.isActive !== undefined ? { isActive: query.isActive } : {}),
+      ...(query.q?.trim()
+        ? { name: { contains: query.q.trim() } }
+        : {}),
+    };
+
+    const [items, total] = await Promise.all([
+      this.prisma.cancellationPolicy.findMany({
+        where,
+        include: {
+          _count: { select: { listings: true } },
+        },
+        orderBy: [{ isDefault: 'desc' }, { createdAt: 'desc' }],
+        skip,
+        take: query.limit,
+      }),
+      this.prisma.cancellationPolicy.count({ where }),
+    ]);
+
+    return buildPaginatedResult(items, total, query.page, query.limit);
+  }
+
+  async getCancellationPolicyDetail(policyId: string) {
+    const policy = await this.prisma.cancellationPolicy.findUnique({
+      where: { id: policyId },
+      include: {
+        _count: { select: { listings: true } },
+      },
+    });
+    if (!policy) {
+      throw new NotFoundException('Cancellation policy not found');
+    }
+    return policy;
+  }
+
+  async updateCancellationPolicy(
+    adminId: string,
+    policyId: string,
+    dto: UpdateCancellationPolicyDto,
+  ) {
+    if (
+      dto.name === undefined &&
+      dto.description === undefined &&
+      dto.freeCancelHoursBefore === undefined &&
+      dto.refundPercentage === undefined &&
+      dto.isDefault === undefined
+    ) {
+      throw new BadRequestException('At least one field must be provided');
+    }
+
+    const existing = await this.prisma.cancellationPolicy.findUnique({
+      where: { id: policyId },
+    });
+    if (!existing) {
+      throw new NotFoundException('Cancellation policy not found');
+    }
+    if (dto.isDefault === true && !existing.isActive) {
+      throw new BadRequestException(
+        'Cannot set an inactive cancellation policy as default; activate it first',
+      );
+    }
+
+    try {
+      return await this.prisma.$transaction(async (tx) => {
+        if (dto.isDefault === true) {
+          await tx.cancellationPolicy.updateMany({
+            where: { isDefault: true, id: { not: policyId } },
+            data: { isDefault: false },
+          });
+        }
+
+        const updated = await tx.cancellationPolicy.update({
+          where: { id: policyId },
+          data: {
+            ...(dto.name !== undefined ? { name: dto.name.trim() } : {}),
+            ...(dto.description !== undefined
+              ? { description: dto.description.trim() }
+              : {}),
+            ...(dto.freeCancelHoursBefore !== undefined
+              ? { freeCancelHoursBefore: dto.freeCancelHoursBefore }
+              : {}),
+            ...(dto.refundPercentage !== undefined
+              ? {
+                  refundPercentage: new Prisma.Decimal(
+                    dto.refundPercentage,
+                  ).toDecimalPlaces(2, Prisma.Decimal.ROUND_HALF_UP),
+                }
+              : {}),
+            ...(dto.isDefault !== undefined
+              ? { isDefault: dto.isDefault }
+              : {}),
+          },
+        });
+
+        await this.auditService.log(
+          {
+            actorId: adminId,
+            actorRole: 'ADMIN',
+            action: 'CANCELLATION_POLICY_UPDATED',
+            entityType: 'CancellationPolicy',
+            entityId: policyId,
+            oldValues: {
+              name: existing.name,
+              freeCancelHoursBefore: existing.freeCancelHoursBefore,
+              refundPercentage: existing.refundPercentage.toString(),
+              isDefault: existing.isDefault,
+            },
+            newValues: {
+              name: updated.name,
+              freeCancelHoursBefore: updated.freeCancelHoursBefore,
+              refundPercentage: updated.refundPercentage.toString(),
+              isDefault: updated.isDefault,
+            },
+          },
+          tx,
+        );
+
+        return updated;
+      });
+    } catch (error) {
+      if (
+        error instanceof Prisma.PrismaClientKnownRequestError &&
+        error.code === 'P2002'
+      ) {
+        throw new ConflictException(
+          `Cancellation policy with name "${dto.name?.trim()}" already exists`,
+        );
+      }
+      throw error;
+    }
+  }
+
+  async updateCancellationPolicyStatus(
+    adminId: string,
+    policyId: string,
+    isActive: boolean,
+  ) {
+    const existing = await this.prisma.cancellationPolicy.findUnique({
+      where: { id: policyId },
+    });
+    if (!existing) {
+      throw new NotFoundException('Cancellation policy not found');
+    }
+
+    if (existing.isActive === isActive) {
+      return { idempotent: true, policy: existing };
+    }
+
+    const updated = await this.prisma.$transaction(async (tx) => {
+      const claim = await tx.cancellationPolicy.updateMany({
+        where: { id: policyId, isActive: existing.isActive },
+        data: {
+          isActive,
+          ...(!isActive && existing.isDefault ? { isDefault: false } : {}),
+        },
+      });
+      if (claim.count !== 1) {
+        throw new ConflictException(
+          'Cancellation policy status changed concurrently; please retry',
+        );
+      }
+
+      const fresh = await tx.cancellationPolicy.findUnique({
+        where: { id: policyId },
+      });
+
+      await this.auditService.log(
+        {
+          actorId: adminId,
+          actorRole: 'ADMIN',
+          action: isActive
+            ? 'CANCELLATION_POLICY_ACTIVATED'
+            : 'CANCELLATION_POLICY_DEACTIVATED',
+          entityType: 'CancellationPolicy',
+          entityId: policyId,
+          oldValues: { isActive: existing.isActive, isDefault: existing.isDefault },
+          newValues: { isActive, isDefault: fresh?.isDefault ?? false },
+        },
+        tx,
+      );
+
+      return fresh;
+    });
+
+    return { idempotent: false, policy: updated };
   }
 }

@@ -472,3 +472,59 @@ export class UpdateRoomTypeDto extends PartialType(CreateRoomTypeDto) {
   @IsBoolean()
   isActive?: boolean;
 }
+
+export class AddListingImageDto {
+  @ApiProperty({
+    example: 'voyage-de-bloom/listings/<partnerId>/<listingId>/photo-1',
+    description: 'Cloudinary publicId uploaded via signed upload',
+  })
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(255)
+  publicId!: string;
+
+  @ApiPropertyOptional({
+    description: 'Optional Cloudinary secure_url to cross-check',
+  })
+  @IsOptional()
+  @IsUrl()
+  url?: string;
+
+  @ApiPropertyOptional({ example: 'Poolside villa view' })
+  @IsOptional()
+  @IsString()
+  @MaxLength(255)
+  altText?: string;
+
+  @ApiPropertyOptional({ example: 0, minimum: 0 })
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(0)
+  sortOrder?: number;
+
+  @ApiPropertyOptional({ example: false })
+  @IsOptional()
+  @IsBoolean()
+  isPrimary?: boolean;
+}
+
+export class UpdateListingImageDto {
+  @ApiPropertyOptional({ example: 'Updated image caption' })
+  @IsOptional()
+  @IsString()
+  @MaxLength(255)
+  altText?: string;
+
+  @ApiPropertyOptional({ example: 1, minimum: 0 })
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(0)
+  sortOrder?: number;
+
+  @ApiPropertyOptional({ example: true })
+  @IsOptional()
+  @IsBoolean()
+  isPrimary?: boolean;
+}

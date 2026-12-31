@@ -33,7 +33,9 @@ export class MailService {
     return this.resend !== null;
   }
 
-  async sendEmail(options: SendMailOptions): Promise<{ sent: boolean }> {
+  async sendEmail(
+    options: SendMailOptions,
+  ): Promise<{ sent: boolean; error?: string }> {
     if (!this.resend) {
       const msg = `Resend is not configured (RESEND_API_KEY missing). Skipping email "${options.subject}" to ${options.to}`;
       if (this.nodeEnv === 'production') {
@@ -41,7 +43,7 @@ export class MailService {
       } else {
         this.logger.warn(msg);
       }
-      return { sent: false };
+      return { sent: false, error: 'RESEND_API_KEY is not configured' };
     }
 
     try {
@@ -56,16 +58,21 @@ export class MailService {
         this.logger.error(
           `Resend error sending "${options.subject}" to ${options.to}: ${result.error.message}`,
         );
-        return { sent: false };
+        return {
+          sent: false,
+          error: result.error.message.slice(0, 500),
+        };
       }
 
       return { sent: true };
     } catch (error) {
+      const errMsg =
+        error instanceof Error ? error.message.slice(0, 500) : String(error);
       this.logger.error(
         `Failed to send email "${options.subject}" to ${options.to}`,
         error instanceof Error ? error.stack : String(error),
       );
-      return { sent: false };
+      return { sent: false, error: errMsg };
     }
   }
 
@@ -197,6 +204,119 @@ export class MailService {
         `<p>Hello ${this.escapeHtml(fullName)},</p>
          <p>Your booking <strong>${this.escapeHtml(bookingCode)}</strong> status is now <strong>${this.escapeHtml(newStatus)}</strong>.</p>
          ${reason ? `<p>Note: ${this.escapeHtml(reason)}</p>` : ''}`,
+      ),
+    });
+  }
+
+  async sendRefundStatusNotification(
+    to: string,
+    fullName: string,
+    bookingCode: string,
+    amount: string,
+    currency: string,
+    statusLabel: string,
+    reason?: string,
+  ): Promise<{ sent: boolean }> {
+    return this.sendEmail({
+      to,
+      subject: `Refund ${statusLabel}: ${bookingCode}`,
+      html: this.wrapLayout(
+        `Refund ${statusLabel}`,
+        `<p>Hello ${this.escapeHtml(fullName)},</p>
+         <p>Your refund of <strong>${this.escapeHtml(currency)} ${this.escapeHtml(amount)}</strong> for booking <strong>${this.escapeHtml(bookingCode)}</strong> is now <strong>${this.escapeHtml(statusLabel)}</strong>.</p>
+         ${reason ? `<p>Details: ${this.escapeHtml(reason)}</p>` : ''}`,
+      ),
+    });
+  }
+
+  async sendPartnerApplicationStatusNotification(
+    to: string,
+    fullName: string | null,
+    businessName: string,
+    approved: boolean,
+    reason?: string,
+  ): Promise<{ sent: boolean }> {
+    const greeting = fullName?.trim()
+      ? `<p>Hello ${this.escapeHtml(fullName.trim())},</p>`
+      : '<p>Hello,</p>';
+    return this.sendEmail({
+      to,
+      subject: approved
+        ? `Partner Application Approved: ${businessName}`
+        : `Partner Application Update: ${businessName}`,
+      html: this.wrapLayout(
+        approved
+          ? 'Welcome as a Voyage de Bloom Partner'
+          : 'Partner Application Rejected',
+        `${greeting}
+         <p>Your partner application for <strong>${this.escapeHtml(businessName)}</strong> has been <strong>${approved ? 'APPROVED' : 'REJECTED'}</strong>.</p>
+         ${reason ? `<p>Reason: ${this.escapeHtml(reason)}</p>` : ''}`,
+      ),
+    });
+  }
+
+  async sendListingModerationNotification(
+    to: string,
+    businessName: string,
+    listingTitle: string,
+    approved: boolean,
+    notes?: string,
+  ): Promise<{ sent: boolean }> {
+    return this.sendEmail({
+      to,
+      subject: approved
+        ? `Listing Published: ${listingTitle}`
+        : `Listing Moderation Update: ${listingTitle}`,
+      html: this.wrapLayout(
+        approved ? 'Listing Approved & Published' : 'Listing Needs Attention',
+        `<p>Hello ${this.escapeHtml(businessName)},</p>
+         <p>Your listing <strong>${this.escapeHtml(listingTitle)}</strong> has been <strong>${approved ? 'PUBLISHED' : 'REJECTED'}</strong>.</p>
+         ${notes ? `<p>Moderation notes: ${this.escapeHtml(notes)}</p>` : ''}`,
+      ),
+    });
+  }
+
+  async sendReviewReplyNotification(
+    to: string,
+    fullName: string,
+    listingTitle: string,
+    partnerReply: string,
+  ): Promise<{ sent: boolean }> {
+    return this.sendEmail({
+      to,
+      subject: `New reply to your review on ${listingTitle}`,
+      html: this.wrapLayout(
+        'Partner Replied to Your Review',
+        `<p>Hello ${this.escapeHtml(fullName)},</p>
+         <p>The partner for <strong>${this.escapeHtml(listingTitle)}</strong> replied to your review:</p>
+         <blockquote style="border-left: 3px solid #0f766e; padding-left: 12px; color: #374151;">${this.escapeHtml(partnerReply)}</blockquote>`,
+      ),
+    });
+  }
+
+  async sendBookingPaymentReminder(
+    to: string,
+    fullName: string,
+    bookingCode: string,
+    listingTitle: string,
+    dpAmount: string,
+    currency: string,
+    minutesRemaining: number,
+    paymentDeadlineIso: string,
+  ): Promise<{ sent: boolean; error?: string }> {
+    return this.sendEmail({
+      to,
+      subject: `Payment Reminder (${minutesRemaining}m left): ${bookingCode}`,
+      html: this.wrapLayout(
+        'Complete Your Down Payment',
+        `<p>Hello ${this.escapeHtml(fullName)},</p>
+         <p>Your booking <strong>${this.escapeHtml(bookingCode)}</strong> for <strong>${this.escapeHtml(listingTitle)}</strong> is waiting for Down Payment.</p>
+         <ul>
+           <li>Down Payment Due: <strong>${this.escapeHtml(currency)} ${this.escapeHtml(dpAmount)}</strong></li>
+           <li>Time Remaining: approximately <strong>${minutesRemaining} minute(s)</strong></li>
+           <li>Payment Deadline (UTC): ${this.escapeHtml(paymentDeadlineIso)}</li>
+         </ul>
+         <p>Please complete your payment before the deadline so your booking does not expire automatically.</p>`,
       ),
     });
   }

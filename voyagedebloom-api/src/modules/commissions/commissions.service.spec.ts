@@ -3,12 +3,20 @@ import { Prisma } from '@prisma/client';
 import { describe, expect, it, vi } from 'vitest';
 import type { PrismaService } from '../../database/prisma.service.js';
 import type { AuditService } from '../audit/audit.service.js';
+import type { NotificationsService } from '../notifications/notifications.service.js';
 import { CommissionsService } from './commissions.service.js';
 
 describe('CommissionsService', () => {
   const mockPrisma = {} as unknown as PrismaService;
   const mockAudit = { log: vi.fn() } as unknown as AuditService;
-  const service = new CommissionsService(mockPrisma, mockAudit);
+  const mockNotifications = {
+    create: vi.fn(),
+  } as unknown as NotificationsService;
+  const service = new CommissionsService(
+    mockPrisma,
+    mockAudit,
+    mockNotifications,
+  );
 
   it('calculates 10% platform commission and partner net amount accurately', () => {
     const result = service.calculateCommission(

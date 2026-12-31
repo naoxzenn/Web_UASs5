@@ -30,6 +30,14 @@ export class RegisterDto {
   @IsString()
   @MaxLength(30)
   phone?: string;
+
+  @ApiPropertyOptional({
+    description: 'Cloudflare Turnstile response token from frontend widget',
+  })
+  @IsOptional()
+  @IsString()
+  @MaxLength(2048)
+  turnstileToken?: string;
 }
 
 export class LoginDto {
@@ -41,6 +49,14 @@ export class LoginDto {
   @IsString()
   @IsNotEmpty()
   password!: string;
+
+  @ApiPropertyOptional({
+    description: 'Cloudflare Turnstile response token from frontend widget',
+  })
+  @IsOptional()
+  @IsString()
+  @MaxLength(2048)
+  turnstileToken?: string;
 }
 
 export class GoogleAuthDto {
@@ -68,6 +84,14 @@ export class ForgotPasswordDto {
   @ApiProperty({ example: 'traveler@example.com' })
   @IsEmail()
   email!: string;
+
+  @ApiPropertyOptional({
+    description: 'Cloudflare Turnstile response token from frontend widget',
+  })
+  @IsOptional()
+  @IsString()
+  @MaxLength(2048)
+  turnstileToken?: string;
 }
 
 export class ResetPasswordDto {

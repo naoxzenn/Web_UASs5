@@ -22,12 +22,18 @@ import { RefundsService } from '../refunds/refunds.service.js';
 import { AdminService } from './admin.service.js';
 import {
   AdminBookingsQueryDto,
+  AdminCancellationPoliciesQueryDto,
   AdminCommissionsQueryDto,
   AdminLedgerQueryDto,
   AdminListingsQueryDto,
+  CreateCancellationPolicyDto,
   ModerateListingDto,
+  ReactivatePartnerDto,
   ReviewPartnerApplicationDto,
+  SuspendPartnerDto,
   SettleCommissionDto,
+  UpdateCancellationPolicyDto,
+  UpdateCancellationPolicyStatusDto,
   UpdateUserStatusDto,
 } from './dto/admin.dto.js';
 
@@ -84,6 +90,26 @@ export class AdminController {
     @Body() dto: ReviewPartnerApplicationDto,
   ) {
     return this.adminService.reviewPartnerApplication(admin.id, id, dto);
+  }
+
+  @Patch('partners/:partnerId/suspend')
+  @ApiOperation({ summary: 'Suspend an active partner with mandatory reason' })
+  suspendPartner(
+    @CurrentUser() admin: AuthenticatedUser,
+    @Param('partnerId', ParseUUIDPipe) partnerId: string,
+    @Body() dto: SuspendPartnerDto,
+  ) {
+    return this.adminService.suspendPartner(admin.id, partnerId, dto);
+  }
+
+  @Patch('partners/:partnerId/reactivate')
+  @ApiOperation({ summary: 'Reactivate a suspended partner' })
+  reactivatePartner(
+    @CurrentUser() admin: AuthenticatedUser,
+    @Param('partnerId', ParseUUIDPipe) partnerId: string,
+    @Body() dto: ReactivatePartnerDto,
+  ) {
+    return this.adminService.reactivatePartner(admin.id, partnerId, dto);
   }
 
   @Get('listings')
@@ -176,5 +202,50 @@ export class AdminController {
   @ApiOperation({ summary: 'Inspect system audit logs' })
   listAuditLogs(@Query() query: PaginationQueryDto) {
     return this.adminService.listAuditLogs(query);
+  }
+
+  @Post('cancellation-policies')
+  @ApiOperation({ summary: 'Create a master cancellation policy (ADMIN)' })
+  createCancellationPolicy(
+    @CurrentUser() admin: AuthenticatedUser,
+    @Body() dto: CreateCancellationPolicyDto,
+  ) {
+    return this.adminService.createCancellationPolicy(admin.id, dto);
+  }
+
+  @Get('cancellation-policies')
+  @ApiOperation({ summary: 'List all cancellation policies with search & filter' })
+  listCancellationPolicies(@Query() query: AdminCancellationPoliciesQueryDto) {
+    return this.adminService.listCancellationPolicies(query);
+  }
+
+  @Get('cancellation-policies/:id')
+  @ApiOperation({ summary: 'Get cancellation policy detail' })
+  getCancellationPolicyDetail(@Param('id', ParseUUIDPipe) id: string) {
+    return this.adminService.getCancellationPolicyDetail(id);
+  }
+
+  @Patch('cancellation-policies/:id')
+  @ApiOperation({ summary: 'Update a master cancellation policy (ADMIN)' })
+  updateCancellationPolicy(
+    @CurrentUser() admin: AuthenticatedUser,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: UpdateCancellationPolicyDto,
+  ) {
+    return this.adminService.updateCancellationPolicy(admin.id, id, dto);
+  }
+
+  @Patch('cancellation-policies/:id/status')
+  @ApiOperation({ summary: 'Activate or deactivate a cancellation policy (ADMIN)' })
+  updateCancellationPolicyStatus(
+    @CurrentUser() admin: AuthenticatedUser,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: UpdateCancellationPolicyStatusDto,
+  ) {
+    return this.adminService.updateCancellationPolicyStatus(
+      admin.id,
+      id,
+      dto.isActive,
+    );
   }
 }

@@ -3,12 +3,16 @@ import { DpType } from '@prisma/client';
 import { describe, expect, it, vi } from 'vitest';
 import type { PrismaService } from '../../database/prisma.service.js';
 import type { AuditService } from '../audit/audit.service.js';
+import type { MediaService } from '../media/media.service.js';
+import type { NotificationsService } from '../notifications/notifications.service.js';
 import { ListingsService } from './listings.service.js';
 
 describe('ListingsService DP Validation', () => {
   const service = new ListingsService(
     {} as unknown as PrismaService,
     { log: vi.fn() } as unknown as AuditService,
+    {} as unknown as MediaService,
+    { create: vi.fn(), notifyAdmins: vi.fn() } as unknown as NotificationsService,
   );
 
   it('accepts percentage DP >= 10% and <= 100%', () => {
